@@ -65,6 +65,10 @@ members = [
     "plugins/rust-settings",
     "plugins/wintools",
     "plugins/oxid-settings",
+    "plugins/yuukaa-cleaner",
+    "plugins/yuukaa-snip",
+    "plugins/yuukaa-disk-health",
+    "plugins/winnyuuk-ui",
     "tools/winrust-sign",
 ]
 # Stay separate projects with their own target\ and Cargo.lock, because they need panic = "unwind" (the profile below is

@@ -3826,6 +3826,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "winnyuuk-ui"
+version = "0.2.0"
+dependencies = [
+ "embed-resource",
+ "image",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "winreg"
 version = "0.56.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3965,6 +3974,32 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
+]
+
+[[package]]
+name = "yuukaa-cleaner"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "windows-sys 0.61.2",
+ "winrust-common",
+]
+
+[[package]]
+name = "yuukaa-disk-health"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "yuukaa-snip"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "image",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,0 +1,46 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="WinnYuuk Custom UI (x86)"
+           Language="1033"
+           Version="0.2.6.0"
+           Manufacturer="Azis Maulana (Yuukaa Developer)"
+           UpgradeCode="D9C2A634-7E5F-4A0B-9C3D-4A8B0E6F3142"
+           Scope="perMachine">
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of WinnYuuk Custom UI is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="WinnYuukIcon.ico" SourceFile="..\plugins\winnyuuk-ui\app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="WinnYuukIcon.ico" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <Property Id="INSTALLFOLDER">
+      <RegistrySearch Id="FindInstallDir" Root="HKCU" Key="Software\WinnYuukCustomUI" Name="InstallDir" Type="raw" />
+    </Property>
+
+    <ui:WixUI Id="WixUI_InstallDir" />
+    <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
+
+    <StandardDirectory Id="ProgramFilesFolder">
+      <Directory Id="INSTALLFOLDER" Name="WinnYuuk Custom UI">
+        <Component Id="MainBinaries32" Guid="C5A8E3D2-1F67-4C34-8E9D-34F5A6B7C803">
+          <File Id="WinnYuukUIExe32" Source="..\dist\TravelPack\WinnYuukUI-Travel-x86\WinnYuukUI.exe" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="WinnYuuk Custom UI">
+        <Component Id="StartMenuShortcuts32" Guid="D6B9F4E3-2A78-4D45-9F0E-45A6B7C8D904">
+          <Shortcut Id="ScWinnYuukUI32" Name="WinnYuuk Custom UI" Description="Live Video Wallpaper, Icon Customizer &amp; Beautifier" Target="[INSTALLFOLDER]WinnYuukUI.exe" WorkingDirectory="INSTALLFOLDER" Icon="WinnYuukIcon.ico" />
+          <RemoveFolder Id="CleanStartMenu32" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\WinnYuukCustomUI" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+          <RegistryValue Root="HKCU" Key="Software\WinnYuukCustomUI" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="ProductFeature" Title="WinnYuuk Custom UI" Level="1">
+      <ComponentRef Id="MainBinaries32" />
+      <ComponentRef Id="StartMenuShortcuts32" />
+    </Feature>
+  </Package>
+</Wix>

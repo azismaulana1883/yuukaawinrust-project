@@ -34,25 +34,39 @@ pub(super) fn ask(d: char, q: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Fills the list with search hits from every drive's service. Rows hold absolute paths, so joining them
-/// onto the current dir still yields the right file. Blocks the UI for the duration of the query (fast).
-/// Never call with ST borrowed.
+/// Returns true when `p` is empty (This PC) or a drive root like `G:\`, so search runs globally.
+pub(super) fn is_drive_root(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() == 2 && bytes[1] == b':'
+        || (bytes.len() == 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/'))
+}
+
+/// Fills the list with search hits: scoped to the current subfolder when inside one, or global across
+/// drives when at a drive root (e.g. `G:\`) or This PC. Never call with ST borrowed.
 pub(super) fn search(h: HWND, q: &str) {
+    let cur = cur_dir();
     let mut rows = vec![];
     let mut more = String::new();
     let mut indexed = false; // some drive had a rust-search service
-    for d in 'A'..='Z' {
-        let Some(reply) = ask(d, q) else { continue };
-        indexed = true;
-        for line in reply.lines() {
-            if line.starts_with("... ") { more = format!(", {}", line.trim_start_matches("... ")); continue; }
-            let m = fs::metadata(line).ok();
-            rows.push(row(line.to_string(), m.as_ref()));
+    if is_drive_root(&cur) {
+        for d in 'A'..='Z' {
+            let Some(reply) = ask(d, q) else { continue };
+            indexed = true;
+            for line in reply.lines() {
+                if line.starts_with("... ") { more = format!(", {}", line.trim_start_matches("... ")); continue; }
+                let m = fs::metadata(line).ok();
+                rows.push(row(line.to_string(), m.as_ref()));
+            }
         }
     }
     if !indexed {
-        // no rust-search installed: look through the current folder and below instead
-        let (local, cut, flipped) = local_search(&cur_dir(), q);
+        // subfolder search or no rust-search installed: walk the current folder and below
+        let (local, cut, flipped) = local_search(&cur, q);
         if flipped { more = tf!(" для «{}»", " for \u{201C}{}\u{201D}", ja: "「{}」として", pt: " para \u{201C}{}\u{201D}", zh: "（按「{}」）", es: " para «{}»", de: " für „{}“", fr: " pour « {} »", tr: "  “{}” için", flip_layout(q)); } // typed in the wrong layout: shown what was meant
         rows = local;
         if cut { more += t!(", остановлено: уточните запрос", ", stopped early: narrow the search", ja: "、中断: 検索範囲を狭めてください", pt: ", interrompido: refine a pesquisa", zh: "，已提前停止：请缩小搜索范围", es: ", se detuvo antes: afina la búsqueda", de: ", vorzeitig beendet: Suche eingrenzen", fr: ", arrêtée prématurément : affinez la recherche", tr: " , erken durduruldu: aramayı daralt"); }
@@ -237,4 +251,13 @@ fn folder_sizes_yield_between_batches_and_drop_cancelled_totals() {
     assert_eq!(total, Some(5));
     assert_eq!(remaining, 31);
     assert_eq!(cancelled, None);
+}
+
+#[test]
+fn drive_root_detection() {
+    assert!(is_drive_root(Path::new("")));
+    assert!(is_drive_root(Path::new(r"G:\")));
+    assert!(is_drive_root(Path::new("G:")));
+    assert!(!is_drive_root(Path::new(r"G:\Download")));
+    assert!(!is_drive_root(Path::new(r"C:\Users\azism")));
 }

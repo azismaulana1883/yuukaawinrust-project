@@ -233,9 +233,9 @@ pub(crate) fn updater_sync() {
     }
 }
 
-/// Whether automatic updates are enabled (HKLM\...\Uninstall\WinRust AutoUpdate != 0).
+/// Upstream auto-update is disabled in this custom standalone build.
 pub(crate) fn autoupdate_enabled() -> bool {
-    out("reg", &["query", ARP, "/v", "AutoUpdate"]).ok().and_then(|s| i18n::reg::value(&s).map(|(_, d)| d != "0x0" && d != "0")).unwrap_or(true)
+    false
 }
 
 /// Turns automatic updates on or off: persists `AutoUpdate` in HKLM and enables or disables the scheduled task.

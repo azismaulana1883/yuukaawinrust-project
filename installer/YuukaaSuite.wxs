@@ -1,0 +1,49 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="YuukaaSuite (WinRust Custom)"
+           Language="1033"
+           Version="0.2.0.0"
+           Manufacturer="Azis Maulana (Yuukaa Developer)"
+           UpgradeCode="B7A9E412-5C3F-4D8E-9A1B-2E6F8C4D1020"
+           Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of YuukaaSuite is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="YuukaaIcon.ico" SourceFile="..\app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="YuukaaIcon.ico" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+
+    <ui:WixUI Id="WixUI_InstallDir" />
+    <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="YuukaaSuite">
+        <Component Id="MainBinaries" Guid="E1C4D2A0-7B34-4E12-8F5A-91B2C3D4E501">
+          <File Id="YuukaaCleanerExe" Source="..\dist\TravelPack\YuukaaSuite-Portable-x64\YuukaaCleaner.exe" KeyPath="yes" />
+          <File Id="YuukaaSnipExe" Source="..\dist\TravelPack\YuukaaSuite-Portable-x64\YuukaaSnip.exe" />
+          <File Id="YuukaaDiskHealthExe" Source="..\dist\TravelPack\YuukaaSuite-Portable-x64\YuukaaDiskHealth.exe" />
+          <File Id="RustExplorerExe" Source="..\dist\TravelPack\YuukaaSuite-Portable-x64\rust-explorer.exe" />
+          <File Id="WinRustCustomExe" Source="..\dist\Installer\WinRust-Custom.exe" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="YuukaaSuite">
+        <Component Id="StartMenuShortcuts" Guid="F2D5E3B1-8C45-4F23-9A6B-02C3D4E5F602">
+          <Shortcut Id="ScCleaner" Name="YuukaaCleaner" Description="Cleaner, Optimizer, App Sleeper &amp; Game Booster" Target="[INSTALLFOLDER]YuukaaCleaner.exe" WorkingDirectory="INSTALLFOLDER" Icon="YuukaaIcon.ico" />
+          <Shortcut Id="ScSnip" Name="YuukaaSnip" Description="Snipping Tool with Print &amp; PNG Save" Target="[INSTALLFOLDER]YuukaaSnip.exe" WorkingDirectory="INSTALLFOLDER" Icon="YuukaaIcon.ico" />
+          <Shortcut Id="ScDiskHealth" Name="YuukaaDiskHealth" Description="NVMe, SATA SSD &amp; HDD SMART Health" Target="[INSTALLFOLDER]YuukaaDiskHealth.exe" WorkingDirectory="INSTALLFOLDER" Icon="YuukaaIcon.ico" />
+          <Shortcut Id="ScExplorer" Name="Yuukaa Explorer" Description="Fast Tabbed File Manager" Target="[INSTALLFOLDER]rust-explorer.exe" WorkingDirectory="INSTALLFOLDER" Icon="YuukaaIcon.ico" />
+          <RemoveFolder Id="CleanStartMenu" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\YuukaaSuite" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="ProductFeature" Title="YuukaaSuite Applications" Level="1">
+      <ComponentRef Id="MainBinaries" />
+      <ComponentRef Id="StartMenuShortcuts" />
+    </Feature>
+  </Package>
+</Wix>
