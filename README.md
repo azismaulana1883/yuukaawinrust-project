@@ -1,43 +1,85 @@
-# WinRust Yuukaa (WinnYuuk Suite)
+# WinRust Yuukaa (`yuukaawinrust-project`)
 
-Lightweight, native Win32 Windows utilities and shell replacements written in **Rust** — no .NET, no Electron, no telemetry.
-
-Customized and extended by **Azis Maulana (Yuukaa Developer)**.
+> **Native Win32 Windows Shell & Utilities in Pure Rust** — no .NET, no Electron, no WebView2, no telemetry.
+> Customized and extended by **Azis Maulana (Yuukaa Developer)**.
 
 ---
 
-## What's Included
+## Why WinRust Yuukaa? (Very Low RAM vs Stock Windows)
 
-### Custom Yuukaa Applications (`plugins/yuukaa-*`, `plugins/winnyuuk-ui`)
+Stock Windows components (`explorer.exe`, Windows Search, Task Manager, Edge/WebView2 panels) consume hundreds of megabytes of RAM. Every application in **WinRust Yuukaa** is compiled natively to Win32 machine code in Rust:
+
+| Component | Stock Windows / Typical App | WinRust Yuukaa (Native Rust) | Binary Size |
+|---|---|---|---|
+| **Desktop Shell & Taskbar** (`topbar` + `rust-explorer`) | `explorer.exe` (~366 MB RAM) | ~46 MB RAM total shell | 1.68 MB + 7.24 MB |
+| **Task Manager** (`rtaskmgr-win32`) | Windows Taskmgr | ~21 MB RAM | 1.46 MB |
+| **System Cleaner & Booster** (`YuukaaCleaner`) | CCleaner / Electron tools (100–300 MB) | ~13.9 MB RAM | 0.50 MB |
+| **Live Scene Wallpaper** (`WinnYuukUI --scene`) | Wallpaper Engine / WebView | ~11.7 MB RAM | 1.13 MB |
+| **Snipping Tool + Print** (`YuukaaSnip`) | Windows Snipping Tool | Lightweight Win32 GDI | 0.40 MB |
+| **Disk Health SMART** (`YuukaaDiskHealth`) | CrystalDiskInfo / Heavy GUIs | Lightweight Win32 IOCTL | 0.29 MB |
+
+---
+
+## Supported Operating Systems
+
+- **Windows 10 & Windows 11 (64-bit / x64)** — **Full Support** (all Yuukaa Suite apps, `WinnYuukUI`, and `WinRust-Custom` shell/system replacements).
+- **Windows 10 & Windows 11 (32-bit / x86)** — Supported for **`WinnYuukUI`** (`WinnYuukUI-Installer-x86.msi` & `WinnYuukUI-Travel-x86.zip`). Core `WinRust` shell/explorer components require 64-bit Windows (`x64`).
+
+---
+
+## What We Built & What You Can Install
+
+### 1. Custom Yuukaa Applications
 - **`YuukaaCleaner.exe`** (`plugins/yuukaa-cleaner`):
-  - **Analyze & Clean**: Temp files, safe browser caches (keeps logins/cookies), NVIDIA unpacked drivers & downloader cache, DirectX shader cache, crash dumps, Windows Update cache, and **Smart Drive Analyzer** (per-partition `C:`/`D:`/`E:`/`F:`/`G:` safe junk scanner).
-  - **Optimize & Defrag**: Automatic SSD/NVMe **TRIM** vs HDD **Defrag**, DNS flush, and DISM WinSxS component cleanup.
-  - **App Sleeper**: Windows Eco Mode (EcoQoS) and protected process Suspend/Resume (`NtSuspendProcess`/`NtResumeProcess`) with automatic wake-on-exit.
+  - **Analyze & Clean**: User/Windows Temp, safe Browser Caches (keeps logins/cookies), NVIDIA unpacked drivers & downloader cache, DirectX shader cache, Crash Dumps, Windows Update cache, Recycle Bin.
+  - **Smart Drive Analyzer**: Select any partition (`C:`, `D:`, `E:`, `F:`, `G:`, etc.) with live streaming results & progress bar to find safe-to-delete junk while skipping protected Windows folders.
+  - **Optimize & Defrag**: Auto-detects **SSD/NVMe** (runs **TRIM**) vs **HDD** (runs **Defrag**), plus DNS Flush & DISM WinSxS cleanup.
+  - **App Sleeper**: Windows Eco Mode (EcoQoS) & protected process Suspend/Resume (`NtSuspendProcess`/`NtResumeProcess`) with automatic wake-on-exit.
   - **Game Booster**: Reversible High Performance power plan, RAM working-set trim, and background app throttling.
+  - **System Tray Mode**: Installed version minimizes to System Tray on close with right-click quick actions (*Open*, *Quick Trim RAM*, *Game Boost*, *Wake All*, *Exit*).
 - **`WinnYuukUI.exe` — WinnYuuk Custom UI** (`plugins/winnyuuk-ui`):
-  - **Live Video Wallpaper**: Hardware-decoded `.mp4`/`.mkv`/`.webm`/`.wmv` playback via `rs-wallpaper.exe`.
-  - **Live Scene Wallpaper**: Built-in `--scene` renderer extracting Wallpaper Engine `scene.pkg` artwork and `Anurati` / `Quicksand` fonts for animated sway + live Day/Date/Clock behind desktop icons.
-  - **Icon Customizer & Beautifier**: Desktop CLSID icons, folder `desktop.ini` icons, Dark/Light mode, transparency, taskbar alignment, and desktop icon visibility.
-- **`YuukaaSnip.exe`** (`plugins/yuukaa-snip`): Fast native snipping tool (Region, Fullscreen, 3s Delay, Clipboard, Save PNG, and direct Windows Print).
-- **`YuukaaDiskHealth.exe`** (`plugins/yuukaa-disk-health`): NVMe, SATA SSD, and SATA HDD SMART health, temperature, power-on hours, and error monitor.
+  - **Live Video Wallpaper**: Hardware-decoded `.mp4`/`.mkv`/`.webm`/`.wmv` via `rs-wallpaper.exe`.
+  - **Live Scene Wallpaper**: Built-in `--scene` mode extracting Wallpaper Engine `scene.pkg` Full-HD artwork and `Anurati` / `Quicksand` fonts for animated sway + live Day/Date/Clock behind desktop icons.
+  - **Icon Customizer & Beautifier**: Replace Desktop icons (*This PC*, *Recycle Bin*, *User Files*, *Network*) & Folder icons (`desktop.ini` + `SPI_SETICONS` refresh), Dark/Light Mode, Transparency, Taskbar Alignment, and Desktop Icon visibility.
+- **`YuukaaSnip.exe`** (`plugins/yuukaa-snip`): Region Snip, Fullscreen, 3s Delay, Clipboard Copy, Save PNG, and direct Windows Printer output.
+- **`YuukaaDiskHealth.exe`** (`plugins/yuukaa-disk-health`): Detects NVMe SSD, SATA SSD, and SATA HDD physical drives via Win32 SMART/NVMe IOCTLs (Health %, Temperature, Power-On Hours, Data Written, Errors).
 
-### Modified WinRust Core & Shell Components
-- **`rust-explorer.exe`** (`plugins/rust-explorer`): Modified search logic in `finding.rs` so searching inside a subfolder scopes to that folder, while searching at a drive root (`G:\`) searches globally.
-- **`WinRust-Custom.exe`** (`src/`): Standalone custom installer/launcher with upstream auto-updater disabled (`src/update/mod.rs`).
-- Core WinRust components: `topbar`, `rust-search`, `rtaskmgr-win32`, `rs-du`, `rs-shell`, `rs-wallpaper`, `wiztree`, `photoview`, `rust-settings`, `wintools`, `oxid-settings`, `debloat`, `purge`, `ReShell`, and `common`.
+### 2. Customized WinRust Shell & Core Replacements (`WinRust-Custom.exe`)
+- **`topbar.exe`**: Customizable Windows 11/Dock taskbar (patched so Floating Dock reserves screen work-area and never covers maximized browser content).
+- **`rust-explorer.exe`**: Fast tabbed File Explorer replacement (patched so searching inside a subfolder scopes to that folder, while searching at a drive root like `G:\` searches globally).
+- **`rtaskmgr-win32.exe`**: Fast native Task Manager (patched search box without inner border artifacts).
+- **`rust-search` (`rs.exe`)**, **`wiztree.exe`**, **`photoview.exe`**, **`rust-settings.exe`**, **`wintools.exe`**, **`rs-du.exe`**, **`debloat.exe`**, **`purge.exe`**.
+- **Standalone Security**: Upstream auto-updater disabled (`src/update/mod.rs`), 100% compiled locally from audited source.
+
+---
+
+## Distribution Structure (`dist/`)
+
+The release files are cleanly separated into **Installer** and **TravelPack (Portable)**:
+
+### `dist/Installer/` (For Permanent Installation + Start Menu Shortcuts + EULA)
+- **`YuukaaSuite-Installer-x64.msi`** — Installs `YuukaaCleaner`, `YuukaaSnip`, `YuukaaDiskHealth`, `rust-explorer`, and `WinRust-Custom` (`x64`).
+- **`WinnYuukUI-Installer-x64.msi`** — Installs `WinnYuuk Custom UI` + `rs-wallpaper.exe` (`x64`, auto-upgrade & remembers install folder).
+- **`WinnYuukUI-Installer-x86.msi`** — Installs `WinnYuuk Custom UI` (`32-bit x86`).
+- **`WinRust-Custom.exe`** — Interactive WinRust shell/component installer & uninstaller (`x64`).
+
+### `dist/TravelPack/` (Portable — No Installation Required)
+- **`YuukaaSuite-Portable-x64.zip`** — Portable `YuukaaCleaner`, `YuukaaSnip`, `YuukaaDiskHealth`, `rust-explorer`.
+- **`WinnYuukUI-Travel-x64.zip`** — Portable `WinnYuukUI.exe` + `rs-wallpaper.exe` (`x64`).
+- **`WinnYuukUI-Travel-x86.zip`** — Portable `WinnYuukUI.exe` (`32-bit x86`).
 
 ---
 
 ## Building from Source
 
 ```powershell
-# Full workspace check
+# Check workspace
 cargo check --workspace
 
-# Build Yuukaa suite apps (x64)
+# Build Yuukaa Suite apps (x64)
 cargo build --release -p yuukaa-cleaner -p yuukaa-snip -p yuukaa-disk-health -p winnyuuk-ui
 
-# Build WinRust-Custom installer & all plugins
+# Build full WinRust-Custom installer + all plugins
 powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
 ```
 
@@ -45,5 +87,5 @@ powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
 
 ## Attribution & License
 
-This project is a customized fork inspired by and built upon **[Lemxy/WinRust](https://github.com/Lemxy/WinRust)**.
+This project is inspired by and forked from **[Lemxy/WinRust](https://github.com/Lemxy/WinRust)**.
 All original WinRust components remain under their original **MIT OR Apache-2.0** dual license (see `LICENSE-MIT` and `LICENSE-APACHE`).
