@@ -186,6 +186,10 @@ fn main() {
     // метка окна: по ней второй запуск находит это окно, не открывая доступ к процессу (UAC-граница)
     if let Some(h) = win.handle.hwnd() {
         single::mark_window(h);
+        unsafe {
+            use winapi::um::winuser::*;
+            SetWindowLongW(h, GWL_STYLE, GetWindowLongW(h, GWL_STYLE) | (WS_CLIPCHILDREN as i32));
+        }
     }
     let mut search = nwg::TextInput::default();
     nwg::TextInput::builder()
@@ -199,6 +203,12 @@ fn main() {
     if let Some(eh) = search.handle.hwnd() {
         unsafe {
             use winapi::um::winuser::*;
+            #[link(name = "uxtheme")]
+            unsafe extern "system" {
+                fn SetWindowTheme(hwnd: *mut winapi::shared::windef::HWND__, app: *const u16, id: *const u16) -> i32;
+            }
+            let empty = [0u16];
+            SetWindowTheme(eh as _, empty.as_ptr(), empty.as_ptr());
             SetWindowLongW(eh, GWL_STYLE, GetWindowLongW(eh, GWL_STYLE) & !(WS_BORDER as i32));
             SetWindowLongW(eh, GWL_EXSTYLE, GetWindowLongW(eh, GWL_EXSTYLE) & !(WS_EX_CLIENTEDGE as i32));
             SetWindowPos(eh, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
