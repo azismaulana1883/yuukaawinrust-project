@@ -196,6 +196,14 @@ fn main() {
         .size((300, 20))
         .build(&mut search)
         .unwrap();
+    if let Some(eh) = search.handle.hwnd() {
+        unsafe {
+            use winapi::um::winuser::*;
+            SetWindowLongW(eh, GWL_STYLE, GetWindowLongW(eh, GWL_STYLE) & !(WS_BORDER as i32));
+            SetWindowLongW(eh, GWL_EXSTYLE, GetWindowLongW(eh, GWL_EXSTYLE) & !(WS_EX_CLIENTEDGE as i32));
+            SetWindowPos(eh, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        }
+    }
     // поле ввода окна «Запустить новую задачу»: контрол создаётся сразу, показывается по требованию
     let mut run_input = nwg::TextInput::default();
     nwg::TextInput::builder()

@@ -23,6 +23,7 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext},
         Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+        Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW},
         WindowsAndMessaging::*,
     },
 };
@@ -33,9 +34,16 @@ use optimizer::DriveOptEntry;
 use sleeper::{ProcessEntry, SleepState};
 
 const WM_WORKER_DONE: u32 = WM_APP + 1;
+const WM_TRAY: u32 = WM_APP + 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_RAM: usize = 1;
 const TIMER_ANIM: usize = 2;
+
+const IDM_OPEN: usize = 2001;
+const IDM_TRIM: usize = 2002;
+const IDM_BOOST: usize = 2003;
+const IDM_WAKE: usize = 2004;
+const IDM_EXIT: usize = 2005;
 
 // Utilitarian dark slate palette (BGR for Win32 COLORREF: 0x00BBGGRR).
 const C_BG: COLORREF = 0x00181311;      // #111318
@@ -901,6 +909,56 @@ fn paint_about(state: &mut AppState, hdc: HDC, b: RECT, f_ui: HFONT, f_bold: HFO
     draw_button(state, hdc, RECT { left: card.left + state.s(18), top: card.top + state.s(236), right: card.left + state.s(215), bottom: card.top + state.s(268) }, "Restore All & Wake Apps", ActionId::RestoreDefaults, false, f_bold);
 }
 
+fn is_installed_mode() -> bool {
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase().contains("program files"))
+}
+
+fn add_tray_icon(hwnd: HWND) {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = unsafe { LoadIconW(GetModuleHandleW(null()), 1 as _) };
+    for (i, c) in "YuukaaCleaner — Azis Maulana".encode_utf16().take(127).enumerate() {
+        nid.szTip[i] = c;
+    }
+    unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+}
+
+fn remove_tray_icon(hwnd: HWND) {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+}
+
+fn show_tray_menu(state: &AppState, hwnd: HWND) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        AppendMenuW(menu, MF_STRING, IDM_OPEN, wide("Open YuukaaCleaner").as_ptr());
+        AppendMenuW(menu, MF_STRING, IDM_TRIM, wide("Quick Trim RAM").as_ptr());
+        let boost_lbl = if state.boost.active { "Disable Game Boost" } else { "Enable Game Boost" };
+        AppendMenuW(menu, MF_STRING, IDM_BOOST, wide(boost_lbl).as_ptr());
+        AppendMenuW(menu, MF_STRING, IDM_WAKE, wide("Wake All Sleeping Apps").as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, IDM_EXIT, wide("Exit YuukaaCleaner").as_ptr());
+
+        let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, null());
+        DestroyMenu(menu);
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AppState;
     if ptr.is_null() {
@@ -1023,7 +1081,45 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             0
         }
+        WM_CLOSE => {
+            if is_installed_mode() {
+                unsafe { ShowWindow(hwnd, SW_HIDE) };
+                0
+            } else {
+                unsafe { DestroyWindow(hwnd) };
+                0
+            }
+        }
+        WM_TRAY => {
+            let ev = (lp & 0xFFFF) as u32;
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                unsafe {
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                }
+            } else if ev == WM_RBUTTONUP {
+                show_tray_menu(state, hwnd);
+            }
+            0
+        }
+        WM_COMMAND => {
+            match wp & 0xFFFF {
+                IDM_OPEN => unsafe {
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                },
+                IDM_TRIM => state.trigger(ActionId::TrimRam),
+                IDM_BOOST => state.trigger(ActionId::ToggleBoost),
+                IDM_WAKE => state.trigger(ActionId::WakeAll),
+                IDM_EXIT => unsafe {
+                    DestroyWindow(hwnd);
+                },
+                _ => {}
+            }
+            0
+        }
         WM_DESTROY => {
+            remove_tray_icon(hwnd);
             booster::disable_boost(&mut state.boost, &mut state.tracked_sleep);
             sleeper::wake_all(&mut state.tracked_sleep);
             unsafe {
@@ -1084,6 +1180,7 @@ fn main() {
     }
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+        add_tray_icon(hwnd);
         SetTimer(hwnd, TIMER_RAM, 2000, None);
         SetTimer(hwnd, TIMER_ANIM, 120, None);
     }

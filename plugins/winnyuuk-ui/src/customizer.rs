@@ -13,8 +13,8 @@ use windows_sys::Win32::{
         RegCloseKey, RegCreateKeyW, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
     },
     UI::{
-        Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify},
-        WindowsAndMessaging::{FindWindowW, HWND_BROADCAST, PostMessageW, SMTO_ABORTIFHUNG, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SendMessageTimeoutW, SystemParametersInfoW, WM_CLOSE, WM_SETTINGCHANGE},
+        Shell::{SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify},
+        WindowsAndMessaging::{FindWindowExW, FindWindowW, HWND_BROADCAST, PostMessageW, SMTO_ABORTIFHUNG, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SendMessageTimeoutW, SystemParametersInfoW, WM_CLOSE, WM_COMMAND, WM_SETTINGCHANGE},
     },
 };
 
@@ -512,7 +512,37 @@ pub fn format_desktop_ini(ico_path: &Path) -> String {
 }
 
 pub fn refresh_shell_icons() {
-    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST | SHCNF_FLUSH, null(), null());
+        // SPI_SETICONS (0x0058): forces Windows Explorer desktop to reload CLSID DefaultIcon (Recycle Bin, This PC, etc.).
+        SystemParametersInfoW(0x0058, 0, null_mut(), SPIF_SENDCHANGE);
+    }
+    let _ = Command::new("ie4uinit.exe")
+        .args(["-ClearIconCache"])
+        .creation_flags(NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new("ie4uinit.exe")
+        .args(["-show"])
+        .creation_flags(NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    // Refresh Desktop view (WM_COMMAND 0x7103 = Refresh) so Recycle Bin / This PC updates immediately.
+    unsafe {
+        let progman = wide("Progman");
+        let defview = wide("SHELLDLL_DefView");
+        let p = FindWindowW(progman.as_ptr(), null());
+        if !p.is_null() {
+            let dv = FindWindowExW(p, null_mut(), defview.as_ptr(), null());
+            if !dv.is_null() {
+                PostMessageW(dv, WM_COMMAND, 0x7103, 0);
+            }
+        }
+    }
 }
 
 // ---------- Windows Beautifier ----------
