@@ -55,8 +55,10 @@ pub(super) fn flip_marker(k: &Path) {
     if k.exists() { let _ = fs::remove_file(k); } else { if let Some(d) = k.parent() { let _ = fs::create_dir_all(d); } let _ = fs::write(k, "1"); }
 }
 
-/// One window, every folder a tab of it (#313).
-pub(super) fn single_marker() -> PathBuf { mixed_marker().with_file_name("single-window") }
+/// Default single-window mode: external folder launches open as tabs in the existing window unless `separate-windows` is set.
+pub(super) fn separate_windows_marker() -> PathBuf { mixed_marker().with_file_name("separate-windows") }
+
+pub(super) fn single_window_mode() -> bool { !separate_windows_marker().exists() }
 
 pub(super) fn mixed_marker() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join("rust-explorer").join("folders-mixed") }
 

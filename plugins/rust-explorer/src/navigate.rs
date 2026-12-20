@@ -148,10 +148,37 @@ pub(super) fn col(list: HWND, i: i32, text: &str, width: i32, right: bool) {
     put(list, LVM_INSERTCOLUMNW, i as usize, &c as *const _ as isize);
 }
 
-/// Opens a new tab on the current folder.
-pub(super) fn tab_new() {
-    let tab = ST.with_borrow_mut(|st| { st.tabs.push(st.dir.clone()); st.active = st.tabs.len() - 1; st.tab });
+pub(super) fn home_dir_from(userprofile: Option<&std::ffi::OsStr>) -> PathBuf {
+    userprofile.filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\"))
+}
+
+pub(super) fn home_dir() -> PathBuf { home_dir_from(env::var_os("USERPROFILE").as_deref()) }
+
+pub(super) fn find_tab_index(tabs: &[PathBuf], target: &Path) -> Option<usize> {
+    let key = shellwin::norm_dir_key(&target.to_string_lossy());
+    tabs.iter().position(|t| shellwin::norm_dir_key(&t.to_string_lossy()) == key)
+}
+
+fn push_and_activate_tab(h: HWND, dir: PathBuf) {
+    let tab = ST.with_borrow_mut(|st| {
+        st.tabs.push(dir.clone());
+        st.active = st.tabs.len() - 1;
+        st.tab
+    });
     tab_text(tab, 0, "", true);
+    load(h, dir);
+}
+
+/// Opens a new tab navigated to Home (`%USERPROFILE%`).
+pub(super) fn tab_new(h: HWND) { push_and_activate_tab(h, home_dir()); }
+
+/// Focuses an existing tab matching `dir` (reloading its contents), or opens `dir` in a new tab.
+pub(super) fn tab_open_or_focus(h: HWND, dir: PathBuf) {
+    if let Some(i) = ST.with_borrow(|st| find_tab_index(&st.tabs, &dir)) {
+        tab_select(h, i);
+    } else {
+        push_and_activate_tab(h, dir);
+    }
 }
 
 /// Opens `dir` in a new tab, staying on the current one (middle click on a folder row).
@@ -297,5 +324,18 @@ mod icon_reentrancy_tests {
             9
         });
         assert_eq!(moved.borrow().rows[0].icon, -1, "different folder must not get stale icon");
+    }
+
+    #[test]
+    fn new_tab_home_and_tab_dedup_work() {
+        use std::ffi::OsStr;
+        assert_eq!(home_dir_from(Some(OsStr::new(r"C:\Users\azism"))), PathBuf::from(r"C:\Users\azism"));
+        assert_eq!(home_dir_from(Some(OsStr::new(""))), PathBuf::from(r"C:\"));
+        assert_eq!(home_dir_from(None), PathBuf::from(r"C:\"));
+
+        let tabs = vec![PathBuf::from(r"C:\Users\azism"), PathBuf::from(r"G:\Download\")];
+        assert_eq!(find_tab_index(&tabs, Path::new(r"g:/download")), Some(1));
+        assert_eq!(find_tab_index(&tabs, Path::new(r"C:\Users\AZISM\")), Some(0));
+        assert_eq!(find_tab_index(&tabs, Path::new(r"D:\Other")), None);
     }
 }

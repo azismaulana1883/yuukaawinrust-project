@@ -89,23 +89,26 @@ fn load_pkg_fonts(pkg: &[u8]) -> (Vec<HANDLE>, bool, bool) {
     let Some(magic_len) = pkg.get(0..4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
         return (handles, false, false);
     };
-    pos += 4 + magic_len as usize;
-    let Some(count) = pkg.get(pos..pos + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
+    pos = pos.checked_add(4).and_then(|p| p.checked_add(magic_len as usize)).unwrap_or(usize::MAX);
+    let Some(count) = pos.checked_add(4).and_then(|end| pkg.get(pos..end)).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
         return (handles, false, false);
     };
     pos += 4;
     let mut entries = vec![];
     for _ in 0..count {
-        let Some(nl) = pkg.get(pos..pos + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
+        let Some(nl) = pos.checked_add(4).and_then(|end| pkg.get(pos..end)).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
             return (handles, false, false);
         };
         pos += 4;
-        let name = pkg.get(pos..pos + nl as usize).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("");
-        pos += nl as usize;
-        let Some(off) = pkg.get(pos..pos + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
+        let Some(name_end) = pos.checked_add(nl as usize) else {
             return (handles, false, false);
         };
-        let Some(sz) = pkg.get(pos + 4..pos + 8).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
+        let name = pkg.get(pos..name_end).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("");
+        pos = name_end;
+        let Some(off) = pos.checked_add(4).and_then(|end| pkg.get(pos..end)).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
+            return (handles, false, false);
+        };
+        let Some(sz) = pos.checked_add(8).and_then(|end| pkg.get(pos + 4..end)).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
             return (handles, false, false);
         };
         pos += 8;
@@ -116,7 +119,13 @@ fn load_pkg_fonts(pkg: &[u8]) -> (Vec<HANDLE>, bool, bool) {
         if !(name.ends_with(".otf") || name.ends_with(".ttf")) {
             continue;
         }
-        if let Some(bytes) = pkg.get(data_start + off..data_start + off + sz) {
+        let Some(start) = data_start.checked_add(off) else {
+            continue;
+        };
+        let Some(end) = start.checked_add(sz) else {
+            continue;
+        };
+        if let Some(bytes) = pkg.get(start..end) {
             let installed = 0u32;
             let h = unsafe { AddFontMemResourceEx(bytes.as_ptr().cast(), bytes.len() as u32, null_mut(), &installed) };
             if !h.is_null() {

@@ -103,7 +103,7 @@ pub(super) unsafe fn on_ui(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match wp {
             1 => { let n = ST.with_borrow(|st| st.tabs.len()); if (lp as usize) < n { tab_select(h, lp as usize); } }
             2 => tab_close_at(h, lp as usize),
-            3 => tab_new(),
+            3 => tab_new(h),
             4 => nav(h, true),
             5 => nav(h, false),
             6 => { if let Some(p) = up_target(&cur_dir()) { load(h, p) } }
@@ -357,9 +357,8 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                     }
                     0x56 if ctrl && !this_pc(&dir) => paste(h, &dir),
                     0x2D if shift && !ctrl && !this_pc(&dir) => paste(h, &dir), // Shift+Insert: paste (#670)
-                    // Ctrl+N: another tab, like the + button; Ctrl+Shift+N (and Ctrl+N on the desktop, which has no tabs): a new
-                    // folder with its name box open, as in Explorer
-                    0x4E if ctrl && !shift && !desk() && !this_pc(&dir) => tab_new(),
+                    // Ctrl+N / Ctrl+T: open a new tab at Home; Ctrl+Shift+N (and Ctrl+N on desktop): new folder
+                    0x4E if ctrl && !shift && !desk() && !this_pc(&dir) => { tab_new(h); return 0; }
                     0x4E if ctrl && !this_pc(&dir) => {
                         let made = new_entry(&dir, t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾"), true);
                         reload(h);
@@ -376,7 +375,7 @@ pub(super) unsafe fn on_notify(h: HWND, lp: LPARAM) -> LRESULT {
                         return 0;
                     }
                     0x32..=0x34 if ctrl && shift => set_desktop_scale([125, 100, 75][vk as usize - 0x32]), // reload below: icons follow the grid
-                    0x54 if ctrl => tab_new(),
+                    0x54 if ctrl => { tab_new(h); return 0; }
                     0x09 if ctrl => {
                         let next = ST.with_borrow(|st| (st.active + 1) % st.tabs.len());
                         tab_select(h, next);

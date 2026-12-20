@@ -1975,8 +1975,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_TAB => {
                 let s = Box::from_raw(wp as *mut String);
                 if let Some((dir, name)) = parse_tab(s.strip_suffix('\0').unwrap_or(&s)) {
-                    tab_new();
-                    load(h, dir);
+                    tab_open_or_focus(h, dir);
                     if let Some(n) = name { select_row(&n); }
                     if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); }
                     winrust_common::fg::force(h); // a plain SetForegroundWindow is refused when the asking app is not in front (#272)
@@ -2188,7 +2187,7 @@ fn main() {
         None
     };
     let new_window = env::args().skip(1).any(|arg| arg == "--new-window");
-    if !bin && !new_window && !desktop && single_marker().exists() && give_to_open_window() { return; }
+    if !bin && !new_window && !desktop && single_window_mode() && give_to_open_window() { return; }
     sh::init();
     unsafe {
         // DPI awareness is declared in the manifest. The screen DPI is just the startup default.

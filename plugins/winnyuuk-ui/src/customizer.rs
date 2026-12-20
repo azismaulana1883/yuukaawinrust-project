@@ -1,12 +1,14 @@
 //! Windows UI Customizer: Live Video Wallpaper, Desktop/Folder Icon Customizer, and Theme/Beautifier.
 use std::{
     env, fs,
+    io::{Read, Seek, SeekFrom, Write},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM},
     Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, SetFileAttributesW},
     System::Registry::{
         HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD,
@@ -14,7 +16,7 @@ use windows_sys::Win32::{
     },
     UI::{
         Shell::{SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify},
-        WindowsAndMessaging::{FindWindowExW, FindWindowW, HWND_BROADCAST, PostMessageW, SMTO_ABORTIFHUNG, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SendMessageTimeoutW, SystemParametersInfoW, WM_CLOSE, WM_COMMAND, WM_SETTINGCHANGE},
+        WindowsAndMessaging::{EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, HWND_BROADCAST, PostMessageW, SMTO_ABORTIFHUNG, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SendMessageTimeoutW, SystemParametersInfoW, WM_CLOSE, WM_COMMAND, WM_SETTINGCHANGE},
     },
 };
 
@@ -140,13 +142,35 @@ pub fn start_live_wallpaper(cfg: &LiveWallpaperCfg) -> Result<String, String> {
 }
 
 fn close_scene_windows() {
+    unsafe extern "system" fn close_if_scene(h: HWND, _: LPARAM) -> i32 {
+        let mut cls = [0u16; 64];
+        let n = unsafe { GetClassNameW(h, cls.as_mut_ptr(), cls.len() as i32) };
+        if n > 0 && String::from_utf16_lossy(&cls[..n as usize]) == "YuukaaSceneWnd" {
+            unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
+        }
+        1
+    }
+    unsafe extern "system" fn scan_worker_children(w: HWND, _: LPARAM) -> i32 {
+        let mut cls = [0u16; 64];
+        let n = unsafe { GetClassNameW(w, cls.as_mut_ptr(), cls.len() as i32) };
+        if n > 0 {
+            let name = String::from_utf16_lossy(&cls[..n as usize]);
+            if name == "WorkerW" || name == "Progman" {
+                unsafe { EnumChildWindows(w, Some(close_if_scene), 0) };
+            }
+        }
+        1
+    }
     let cls = wide("YuukaaSceneWnd");
     unsafe {
+        // Close any top-level WS_POPUP fallback scene windows.
         let mut h = FindWindowW(cls.as_ptr(), null());
         while !h.is_null() {
             PostMessageW(h, WM_CLOSE, 0, 0);
-            h = windows_sys::Win32::UI::WindowsAndMessaging::FindWindowExW(null_mut(), h, cls.as_ptr(), null());
+            h = FindWindowExW(null_mut(), h, cls.as_ptr(), null());
         }
+        // Close WS_CHILD scene windows hosted under Progman / WorkerW (Win 10 & Win 11 23H2/24H2+).
+        EnumWindows(Some(scan_worker_children), 0);
     }
 }
 
@@ -169,11 +193,20 @@ pub fn stop_live_wallpaper(cfg: &mut LiveWallpaperCfg) -> Result<(), String> {
     Ok(())
 }
 
-/// Starts `WinnYuukUI.exe --scene --dir <folder>` for a Wallpaper Engine `scene.pkg` folder.
+/// Starts `WinnYuukUI.exe --scene --dir <folder>` for a Wallpaper Engine `scene.pkg` folder with an embedded image.
 pub fn start_scene_wallpaper(dir: &Path) -> Result<String, String> {
     if !dir.join("scene.pkg").is_file() {
         return Err("scene.pkg not found in selected theme folder.".into());
     }
+    if extract_scene_pkg_video(dir).is_some() {
+        return Err("This scene.pkg contains an embedded video. Click 'Load Theme Folder' to play it with rs-wallpaper.exe.".into());
+    }
+    // Validate that an embedded PNG/JPG exists before claiming success.
+    let pkg_bytes = fs::read(dir.join("scene.pkg")).map_err(|e| e.to_string())?;
+    if parse_pkg_largest_image(&pkg_bytes).is_none() {
+        return Err("No playable PNG/JPG or MP4 found inside scene.pkg.".into());
+    }
+    drop(pkg_bytes);
     let out_dir = env::var_os("APPDATA").map(PathBuf::from).ok_or_else(|| "APPDATA not found".to_string())?.join("WinRust");
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     fs::write(out_dir.join("scene_dir.txt"), dir.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
@@ -313,27 +346,22 @@ pub fn inspect_theme_folder(dir: &Path) -> Result<ThemeFolderInfo, String> {
             }
         }
     }
-    if video_path.is_some() {
+    let scene_pkg = dir.join("scene.pkg");
+    if video_path.is_none() && scene_pkg.is_file() {
+        if let Some(mp4) = extract_scene_pkg_video(dir) {
+            video_path = Some(mp4);
+            kind = "video".into();
+        } else {
+            kind = "scene".into();
+            // Prefer full-resolution artwork from scene.pkg over low-res thumbnail preview.jpg.
+            if let Ok(extracted) = extract_scene_pkg_wallpaper(dir) {
+                preview_path = Some(extracted);
+            }
+        }
+    } else if video_path.is_some() {
         kind = "video".into();
-    } else if dir.join("scene.pkg").is_file() {
-        kind = "scene".into();
     }
-    if preview_path.is_none() && dir.join("scene.pkg").is_file()
-        && let Ok(extracted) = extract_scene_pkg_wallpaper(dir)
-    {
-        preview_path = Some(extracted);
-    } else if dir.join("scene.pkg").is_file()
-        && let Ok(extracted) = extract_scene_pkg_wallpaper(dir)
-    {
-        // Prefer full-resolution artwork from scene.pkg over low-res thumbnail preview.jpg.
-        preview_path = Some(extracted);
-    }
-    if video_path.is_some() {
-        kind = "video".into();
-    } else if dir.join("scene.pkg").is_file() {
-        kind = "scene".into();
-    }
-    if preview_path.is_none() && dir.join("scene.pkg").is_file() {
+    if preview_path.is_none() && scene_pkg.is_file() && video_path.is_none() {
         for name in ["preview.jpg", "preview.png"] {
             let cand = dir.join(name);
             if cand.is_file() {
@@ -352,6 +380,146 @@ fn is_video_ext(p: &Path) -> bool {
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mkv" | "webm" | "wmv"))
 }
 
+fn read_u32_le(f: &mut fs::File) -> Option<u32> {
+    let mut b = [0u8; 4];
+    f.read_exact(&mut b).ok()?;
+    Some(u32::from_le_bytes(b))
+}
+
+fn read_pkg_entries(f: &mut fs::File) -> Option<(u64, Vec<(String, u64, u64)>)> {
+    let magic_len = read_u32_le(f)? as u64;
+    if magic_len > 64 {
+        return None;
+    }
+    f.seek(SeekFrom::Current(magic_len as i64)).ok()?;
+    let count = read_u32_le(f)? as usize;
+    if count > 8192 {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        let name_len = read_u32_le(f)? as usize;
+        if name_len > 4096 {
+            return None;
+        }
+        let mut nb = vec![0u8; name_len];
+        f.read_exact(&mut nb).ok()?;
+        let name = String::from_utf8_lossy(&nb).into_owned();
+        let off = read_u32_le(f)? as u64;
+        let size = read_u32_le(f)? as u64;
+        entries.push((name, off, size));
+    }
+    let data_start = f.stream_position().ok()?;
+    Some((data_start, entries))
+}
+
+/// Finds an embedded MP4 (`ftyp` box) inside a Wallpaper Engine `.tex` header (e.g. `TEXB0004` video texture).
+/// Returns `(mp4_offset_within_tex, mp4_byte_len)`.
+pub fn find_mp4_in_tex_header(header: &[u8], tex_size: u64) -> Option<(u64, u64)> {
+    let p = header.windows(4).position(|w| w == b"ftyp")?;
+    if p < 4 || p + 8 > header.len() {
+        return None;
+    }
+    let brand = &header[p + 4..p + 8];
+    if !brand.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+        return None;
+    }
+    let mp4_start = (p - 4) as u64;
+    let box_size = u32::from_be_bytes(header[p - 4..p].try_into().ok()?) as u64;
+    let remaining = tex_size.checked_sub(mp4_start)?;
+    if box_size < 16 || box_size > remaining {
+        return None;
+    }
+    // TEXB0004 stores the exact blob length as u32 LE right before the MP4 bytes.
+    let mp4_len = if p >= 8 {
+        let pref = u32::from_le_bytes(header[p - 8..p - 4].try_into().ok()?) as u64;
+        if pref >= box_size && pref <= remaining { pref } else { remaining }
+    } else {
+        remaining
+    };
+    Some((mp4_start, mp4_len))
+}
+
+fn cache_slug(dir: &Path) -> String {
+    let raw = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut slug: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(32)
+        .collect();
+    if slug.is_empty() {
+        slug = "scene".into();
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in dir.to_string_lossy().as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{slug}_{hash:016x}")
+}
+
+/// Streams the largest embedded MP4 video from a Wallpaper Engine `scene.pkg` (`TEXB0004`) to cache.
+pub fn extract_scene_pkg_video(dir: &Path) -> Option<PathBuf> {
+    let mut f = fs::File::open(dir.join("scene.pkg")).ok()?;
+    let (data_start, entries) = read_pkg_entries(&mut f)?;
+    let mut best: Option<(u64, u64)> = None;
+    let mut header = [0u8; 256];
+    for (name, off, size) in entries {
+        if !name.ends_with(".tex") || size < 32 {
+            continue;
+        }
+        let abs = data_start.checked_add(off)?;
+        if f.seek(SeekFrom::Start(abs)).is_err() {
+            continue;
+        }
+        let to_read = (size as usize).min(header.len());
+        if f.read_exact(&mut header[..to_read]).is_err() {
+            continue;
+        }
+        if let Some((rel, mp4_len)) = find_mp4_in_tex_header(&header[..to_read], size)
+            && best.is_none_or(|(_, bl)| mp4_len > bl)
+        {
+            best = Some((abs.checked_add(rel)?, mp4_len));
+        }
+    }
+    let (mp4_abs, mp4_len) = best?;
+    let out_dir = env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(env::temp_dir).join(r"WinRust\scene_videos");
+    fs::create_dir_all(&out_dir).ok()?;
+    let out_path = out_dir.join(format!("{}_{mp4_len}.mp4", cache_slug(dir)));
+    if let Ok(meta) = fs::metadata(&out_path)
+        && meta.len() == mp4_len
+    {
+        return Some(out_path);
+    }
+
+    let tmp_path = out_path.with_extension("tmp");
+    f.seek(SeekFrom::Start(mp4_abs)).ok()?;
+    let mut out = fs::File::create(&tmp_path).ok()?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut left = mp4_len;
+    while left > 0 {
+        let want = (left as usize).min(buf.len());
+        let n = f.read(&mut buf[..want]).ok()?;
+        if n == 0 {
+            drop(out);
+            let _ = fs::remove_file(&tmp_path);
+            return None;
+        }
+        if out.write_all(&buf[..n]).is_err() {
+            drop(out);
+            let _ = fs::remove_file(&tmp_path);
+            return None;
+        }
+        left -= n as u64;
+    }
+    drop(out);
+    if fs::rename(&tmp_path, &out_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return None;
+    }
+    Some(out_path)
+}
+
 /// Extracts the largest embedded PNG/JPG from a Wallpaper Engine `scene.pkg` (`PKGV...` + `.tex`).
 pub fn extract_scene_pkg_wallpaper(dir: &Path) -> Result<PathBuf, String> {
     let pkg = fs::read(dir.join("scene.pkg")).map_err(|e| e.to_string())?;
@@ -368,19 +536,20 @@ pub fn extract_scene_pkg_wallpaper(dir: &Path) -> Result<PathBuf, String> {
 pub fn parse_pkg_largest_image(pkg: &[u8]) -> Option<&[u8]> {
     let mut pos = 0usize;
     let magic_len = u32::from_le_bytes(pkg.get(pos..pos + 4)?.try_into().ok()?) as usize;
-    pos += 4 + magic_len;
-    let count = u32::from_le_bytes(pkg.get(pos..pos + 4)?.try_into().ok()?) as usize;
-    pos += 4;
+    pos = pos.checked_add(4)?.checked_add(magic_len)?;
+    let count = u32::from_le_bytes(pkg.get(pos..pos.checked_add(4)?)?.try_into().ok()?) as usize;
+    pos = pos.checked_add(4)?;
 
     let mut entries = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        let name_len = u32::from_le_bytes(pkg.get(pos..pos + 4)?.try_into().ok()?) as usize;
-        pos += 4;
-        let name = std::str::from_utf8(pkg.get(pos..pos + name_len)?).unwrap_or("");
-        pos += name_len;
-        let off = u32::from_le_bytes(pkg.get(pos..pos + 4)?.try_into().ok()?) as usize;
-        let size = u32::from_le_bytes(pkg.get(pos + 4..pos + 8)?.try_into().ok()?) as usize;
-        pos += 8;
+        let name_len = u32::from_le_bytes(pkg.get(pos..pos.checked_add(4)?)?.try_into().ok()?) as usize;
+        pos = pos.checked_add(4)?;
+        let name_end = pos.checked_add(name_len)?;
+        let name = std::str::from_utf8(pkg.get(pos..name_end)?).unwrap_or("");
+        pos = name_end;
+        let off = u32::from_le_bytes(pkg.get(pos..pos.checked_add(4)?)?.try_into().ok()?) as usize;
+        let size = u32::from_le_bytes(pkg.get(pos.checked_add(4)?..pos.checked_add(8)?)?.try_into().ok()?) as usize;
+        pos = pos.checked_add(8)?;
         entries.push((name, off, size));
     }
     let data_start = pos;
@@ -389,7 +558,13 @@ pub fn parse_pkg_largest_image(pkg: &[u8]) -> Option<&[u8]> {
         if !name.ends_with(".tex") {
             continue;
         }
-        let Some(blob) = pkg.get(data_start + off..data_start + off + size) else {
+        let Some(start) = data_start.checked_add(off) else {
+            continue;
+        };
+        let Some(end) = start.checked_add(size) else {
+            continue;
+        };
+        let Some(blob) = pkg.get(start..end) else {
             continue;
         };
         if let Some(p) = blob.windows(8).position(|w| w == b"\x89PNG\r\n\x1a\n") {
@@ -701,5 +876,25 @@ mod tests {
         pkg.extend_from_slice(&tex);
         let out = parse_pkg_largest_image(&pkg).unwrap();
         assert!(out.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn extracts_embedded_mp4_from_texb0004() {
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&32u32.to_be_bytes());
+        mp4.extend_from_slice(b"ftypisom\x00\x00\x02\x00isomiso2avc1mp41");
+        mp4.extend_from_slice(b"\x00\x00\x00\x08free");
+
+        let mut tex = Vec::new();
+        tex.extend_from_slice(b"TEXV0005\0TEXI0001\0");
+        tex.extend_from_slice(&[0u8; 28]);
+        tex.extend_from_slice(b"TEXB0004\0");
+        tex.extend_from_slice(&[0u8; 32]);
+        let mp4_offset = tex.len() + 4;
+        tex.extend_from_slice(&(mp4.len() as u32).to_le_bytes());
+        tex.extend_from_slice(&mp4);
+
+        let found = find_mp4_in_tex_header(&tex, tex.len() as u64);
+        assert_eq!(found, Some((mp4_offset as u64, mp4.len() as u64)));
     }
 }

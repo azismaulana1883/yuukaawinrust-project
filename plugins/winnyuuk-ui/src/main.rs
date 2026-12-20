@@ -581,7 +581,7 @@ fn paint_about(state: &mut AppState, hdc: HDC, b: RECT, f_ui: HFONT, f_bold: HFO
     stroke_rect(hdc, card, C_BORDER);
 
     unsafe { SelectObject(hdc, f_title) };
-    draw_text(hdc, "WinnYuuk Custom UI v0.2.10 (Native Win32 Rust)", RECT { left: card.left + state.s(18), top: card.top + state.s(18), right: card.right - state.s(18), bottom: card.top + state.s(44) }, C_TEXT, DT_LEFT | DT_SINGLELINE);
+    draw_text(hdc, "WinnYuuk Custom UI v0.2.11 (Native Win32 Rust)", RECT { left: card.left + state.s(18), top: card.top + state.s(18), right: card.right - state.s(18), bottom: card.top + state.s(44) }, C_TEXT, DT_LEFT | DT_SINGLELINE);
     unsafe { SelectObject(hdc, f_bold) };
     draw_text(hdc, "Created by Azis Maulana (Yuukaa Developer)", RECT { left: card.left + state.s(18), top: card.top + state.s(48), right: card.right - state.s(18), bottom: card.top + state.s(70) }, C_GREEN, DT_LEFT | DT_SINGLELINE);
     unsafe { SelectObject(hdc, f_ui) };
