@@ -5,7 +5,11 @@ target/
 *.log
 .claude/
 CLAUDE.md
-dist/
+dist/*
+!dist/Installer/
+!dist/TravelPack/
+dist/TravelPack/*
+!dist/TravelPack/*.zip
 installer/.wix/
 installer/obj/
 installer/obj32/
