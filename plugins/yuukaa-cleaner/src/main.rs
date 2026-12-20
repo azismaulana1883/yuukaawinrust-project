@@ -38,6 +38,7 @@ const WM_TRAY: u32 = WM_APP + 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_RAM: usize = 1;
 const TIMER_ANIM: usize = 2;
+const TIMER_BOOST: usize = 3;
 
 const IDM_OPEN: usize = 2001;
 const IDM_TRIM: usize = 2002;
@@ -459,7 +460,12 @@ impl AppState {
                     self.tracked_sleep = tracked;
                     self.ram = booster::ram_status();
                     self.procs = sleeper::list_processes(&self.tracked_sleep);
-                    self.status = format!("Game Boost ACTIVE — trimmed {} procs, {} freed.", self.boost.last_trimmed_count, format_bytes(self.boost.last_freed_bytes));
+                    let standby = if self.boost.standby_purged {
+                        format!("standby purged ({})", format_bytes(self.boost.last_freed_bytes))
+                    } else {
+                        "standby purge skipped (needs Admin)".into()
+                    };
+                    self.status = format!("Game Boost ACTIVE — {standby}, {} apps auto-wake on Alt+Tab.", self.boost.auto_eco_apps.len());
                 }
                 WorkerMsg::BoostDisabled(boost, tracked) => {
                     self.busy = false;
@@ -968,13 +974,28 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     match msg {
         WM_ERASEBKGND => 1,
         WM_TIMER if wp == TIMER_RAM => {
-            state.ram = booster::ram_status();
-            unsafe { InvalidateRect(hwnd, null(), 0) };
+            if unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 } {
+                state.ram = booster::ram_status();
+                unsafe { InvalidateRect(hwnd, null(), 0) };
+            }
             0
         }
         WM_TIMER if wp == TIMER_ANIM => {
-            if state.busy {
+            if state.busy && unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 } {
                 state.anim_tick = state.anim_tick.wrapping_add(1);
+                unsafe { InvalidateRect(hwnd, null(), 0) };
+            }
+            0
+        }
+        WM_TIMER if wp == TIMER_BOOST => {
+            if !state.busy
+                && state.boost.active
+                && booster::sync_boost_foreground(&mut state.boost, &mut state.tracked_sleep)
+                && unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+            {
+                if state.tab == Tab::Sleeper {
+                    state.procs = sleeper::list_processes(&state.tracked_sleep);
+                }
                 unsafe { InvalidateRect(hwnd, null(), 0) };
             }
             0
@@ -1093,9 +1114,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_TRAY => {
             let ev = (lp & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                state.ram = booster::ram_status();
                 unsafe {
                     ShowWindow(hwnd, SW_RESTORE);
                     SetForegroundWindow(hwnd);
+                    InvalidateRect(hwnd, null(), 0);
                 }
             } else if ev == WM_RBUTTONUP {
                 show_tray_menu(state, hwnd);
@@ -1104,10 +1127,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_COMMAND => {
             match wp & 0xFFFF {
-                IDM_OPEN => unsafe {
-                    ShowWindow(hwnd, SW_RESTORE);
-                    SetForegroundWindow(hwnd);
-                },
+                IDM_OPEN => {
+                    state.ram = booster::ram_status();
+                    unsafe {
+                        ShowWindow(hwnd, SW_RESTORE);
+                        SetForegroundWindow(hwnd);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
                 IDM_TRIM => state.trigger(ActionId::TrimRam),
                 IDM_BOOST => state.trigger(ActionId::ToggleBoost),
                 IDM_WAKE => state.trigger(ActionId::WakeAll),
@@ -1125,6 +1152,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             unsafe {
                 KillTimer(hwnd, TIMER_RAM);
                 KillTimer(hwnd, TIMER_ANIM);
+                KillTimer(hwnd, TIMER_BOOST);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(ptr));
                 PostQuitMessage(0);
@@ -1183,6 +1211,7 @@ fn main() {
         add_tray_icon(hwnd);
         SetTimer(hwnd, TIMER_RAM, 2000, None);
         SetTimer(hwnd, TIMER_ANIM, 120, None);
+        SetTimer(hwnd, TIMER_BOOST, 500, None);
     }
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };

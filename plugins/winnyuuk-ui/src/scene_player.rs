@@ -21,6 +21,7 @@ use windows_sys::Win32::{
 };
 
 const TIMER_FRAME: usize = 1;
+const FRAME_INTERVAL_MS: u32 = 50; // 20 FPS: smooth sway with minimal CPU/GDI load.
 
 struct SceneState {
     w: i32,
@@ -28,10 +29,21 @@ struct SceneState {
     img_w: i32,
     img_h: i32,
     bg_bmp: HBITMAP,
+    src_dc: HDC,
+    old_src: HGDIOBJ,
+    mem_dc: HDC,
+    back_bmp: HBITMAP,
+    old_buf: HGDIOBJ,
+    f_day: HFONT,
+    f_sub: HFONT,
+    shadow_brush_ready: bool,
+    last_minute_key: (u16, u16, u16, u16, u16),
+    cached_day: Vec<u16>,
+    cached_date: Vec<u16>,
+    cached_time: Vec<u16>,
     start: Instant,
-    has_anurati: bool,
-    has_quicksand: bool,
-    _font_handles: Vec<HANDLE>,
+    paused: bool,
+    font_handles: Vec<HANDLE>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -146,10 +158,24 @@ fn create_bg_bitmap(img_bytes: &[u8]) -> Option<(HBITMAP, i32, i32)> {
     }
 }
 
-fn is_fullscreen_foreground(sw: i32, sh: i32) -> bool {
+/// Returns true when the desktop is covered by a fullscreen or maximized foreground window on the primary monitor.
+fn is_desktop_covered(fg_is_maximized: bool, fg_rect: RECT, sw: i32, sh: i32) -> bool {
+    let w = fg_rect.right - fg_rect.left;
+    let h = fg_rect.bottom - fg_rect.top;
+    let overlaps_primary = fg_rect.left < sw && fg_rect.right > 0 && fg_rect.top < sh && fg_rect.bottom > 0;
+    if !overlaps_primary {
+        return false;
+    }
+    if w >= sw && h >= sh {
+        return true;
+    }
+    fg_is_maximized && w >= (sw * 9) / 10 && h >= (sh * 4) / 5
+}
+
+fn is_occluded_foreground(sw: i32, sh: i32) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.is_null() {
+        if fg.is_null() || IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 {
             return false;
         }
         let mut pid = 0u32;
@@ -160,14 +186,14 @@ fn is_fullscreen_foreground(sw: i32, sh: i32) -> bool {
         let mut cls = [0u16; 64];
         let n = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32);
         let cname = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
-        if cname == "Progman" || cname == "WorkerW" {
+        if matches!(cname.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
             return false;
         }
         let mut r: RECT = std::mem::zeroed();
         if GetWindowRect(fg, &mut r) == 0 {
             return false;
         }
-        (r.right - r.left) >= sw && (r.bottom - r.top) >= sh
+        is_desktop_covered(IsZoomed(fg) != 0, r, sw, sh)
     }
 }
 
@@ -200,22 +226,36 @@ fn format_clock_lines(st: &SYSTEMTIME) -> (String, String, String) {
     (day.into(), date, time)
 }
 
-fn draw_shadow_text(hdc: HDC, text: &str, r: RECT, color: COLORREF, font: HFONT) {
-    let w: Vec<u16> = text.encode_utf16().collect();
+fn draw_shadow_text_w(hdc: HDC, text: &[u16], r: RECT, color: COLORREF, font: HFONT) {
     unsafe {
         SelectObject(hdc, font);
         let mut sr = RECT { left: r.left + 2, top: r.top + 3, right: r.right + 2, bottom: r.bottom + 3 };
         SetTextColor(hdc, 0x0015100D);
-        DrawTextW(hdc, w.as_ptr(), w.len() as i32, &mut sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DrawTextW(hdc, text.as_ptr(), text.len() as i32, &mut sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         let mut tr = r;
         SetTextColor(hdc, color);
-        DrawTextW(hdc, w.as_ptr(), w.len() as i32, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DrawTextW(hdc, text.as_ptr(), text.len() as i32, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 }
 
-fn paint_scene(state: &SceneState, hdc: HDC) {
+fn update_clock_cache(state: &mut SceneState) {
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut st) };
+    let key = (st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    if state.last_minute_key == key && state.shadow_brush_ready {
+        return;
+    }
+    let (day, date, time) = format_clock_lines(&st);
+    state.cached_day = day.encode_utf16().collect();
+    state.cached_date = date.encode_utf16().collect();
+    state.cached_time = time.encode_utf16().collect();
+    state.last_minute_key = key;
+    state.shadow_brush_ready = true;
+}
+
+fn paint_scene(state: &mut SceneState, hdc: HDC) {
     let t = state.start.elapsed().as_secs_f64();
-    // Smooth sinusoidal sway + subtle breathing zoom (mimics Wallpaper Engine foliage/camera sway).
+    // Smooth sinusoidal sway + subtle breathing zoom using pre-allocated GDI surfaces.
     let zoom = 1.035 + 0.012 * (t * 0.65).sin();
     let src_w = ((state.img_w as f64) / zoom).round() as i32;
     let src_h = ((state.img_h as f64) / zoom).round() as i32;
@@ -224,42 +264,18 @@ fn paint_scene(state: &SceneState, hdc: HDC) {
     let sx = max_dx + ((max_dx as f64) * 0.75 * (t * 0.45).sin()).round() as i32;
     let sy = max_dy + ((max_dy as f64) * 0.75 * (t * 0.35).cos()).round() as i32;
 
+    update_clock_cache(state);
+
     unsafe {
-        let mem = CreateCompatibleDC(hdc);
-        let buf = CreateCompatibleBitmap(hdc, state.w, state.h);
-        let old_buf = SelectObject(mem, buf);
-
-        let src_dc = CreateCompatibleDC(hdc);
-        let old_src = SelectObject(src_dc, state.bg_bmp);
-        SetStretchBltMode(mem, HALFTONE);
-        StretchBlt(mem, 0, 0, state.w, state.h, src_dc, sx, sy, src_w, src_h, SRCCOPY);
-        SelectObject(src_dc, old_src);
-        DeleteDC(src_dc);
-
-        // Live Day / Date / Clock overlay using extracted Anurati & Quicksand fonts.
-        SetBkMode(mem, TRANSPARENT as i32);
-        let mut st: SYSTEMTIME = std::mem::zeroed();
-        GetLocalTime(&mut st);
-        let (day, date, time) = format_clock_lines(&st);
-
-        let day_face = wide(if state.has_anurati { "Anurati" } else { "Segoe UI" });
-        let sub_face = wide(if state.has_quicksand { "Quicksand Bold" } else { "Segoe UI" });
+        // COLORONCOLOR avoids costly per-frame CPU HALFTONE filtering on 1080p frames.
+        StretchBlt(state.mem_dc, 0, 0, state.w, state.h, state.src_dc, sx, sy, src_w, src_h, SRCCOPY);
 
         let cy = (state.h as f64 * 0.56) as i32 + (3.0 * (t * 0.8).sin()).round() as i32;
-        let f_day = CreateFontW(-(state.h / 12).max(48), 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, day_face.as_ptr());
-        let f_sub = CreateFontW(-(state.h / 34).max(20), 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, sub_face.as_ptr());
+        draw_shadow_text_w(state.mem_dc, &state.cached_day, RECT { left: 0, top: cy - 60, right: state.w, bottom: cy + 45 }, 0x00FFFFFF, state.f_day);
+        draw_shadow_text_w(state.mem_dc, &state.cached_date, RECT { left: 0, top: cy + 48, right: state.w, bottom: cy + 84 }, 0x00F4EFEA, state.f_sub);
+        draw_shadow_text_w(state.mem_dc, &state.cached_time, RECT { left: 0, top: cy + 86, right: state.w, bottom: cy + 122 }, 0x00F4EFEA, state.f_sub);
 
-        draw_shadow_text(mem, &day, RECT { left: 0, top: cy - 60, right: state.w, bottom: cy + 45 }, 0x00FFFFFF, f_day);
-        draw_shadow_text(mem, &date, RECT { left: 0, top: cy + 48, right: state.w, bottom: cy + 84 }, 0x00F4EFEA, f_sub);
-        draw_shadow_text(mem, &time, RECT { left: 0, top: cy + 86, right: state.w, bottom: cy + 122 }, 0x00F4EFEA, f_sub);
-
-        DeleteObject(f_day);
-        DeleteObject(f_sub);
-
-        BitBlt(hdc, 0, 0, state.w, state.h, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old_buf);
-        DeleteObject(buf);
-        DeleteDC(mem);
+        BitBlt(hdc, 0, 0, state.w, state.h, state.mem_dc, 0, 0, SRCCOPY);
     }
 }
 
@@ -272,7 +288,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     match msg {
         WM_ERASEBKGND => 1,
         WM_TIMER if wp == TIMER_FRAME => {
-            if !is_fullscreen_foreground(state.w, state.h) {
+            let occluded = is_occluded_foreground(state.w, state.h);
+            state.paused = occluded;
+            if !occluded {
                 unsafe { InvalidateRect(hwnd, null(), 0) };
             }
             0
@@ -280,14 +298,28 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            paint_scene(state, hdc);
+            if !state.paused {
+                paint_scene(state, hdc);
+            } else {
+                unsafe { BitBlt(hdc, 0, 0, state.w, state.h, state.mem_dc, 0, 0, SRCCOPY) };
+            }
             unsafe { EndPaint(hwnd, &ps) };
             0
         }
         WM_DESTROY => {
             unsafe {
                 KillTimer(hwnd, TIMER_FRAME);
+                SelectObject(state.mem_dc, state.old_buf);
+                DeleteObject(state.back_bmp);
+                DeleteDC(state.mem_dc);
+                SelectObject(state.src_dc, state.old_src);
                 DeleteObject(state.bg_bmp);
+                DeleteDC(state.src_dc);
+                DeleteObject(state.f_day);
+                DeleteObject(state.f_sub);
+                for h in state.font_handles.drain(..) {
+                    RemoveFontMemResourceEx(h);
+                }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(ptr));
                 PostQuitMessage(0);
@@ -387,22 +419,56 @@ pub fn run_scene_mode() {
         }
     };
     if hwnd.is_null() {
+        unsafe {
+            DeleteObject(bg_bmp);
+            for h in font_handles {
+                RemoveFontMemResourceEx(h);
+            }
+        }
         return;
     }
+    let (src_dc, old_src, mem_dc, back_bmp, old_buf, f_day, f_sub) = unsafe {
+        let sdc = GetDC(hwnd);
+        let src_dc = CreateCompatibleDC(sdc);
+        let old_src = SelectObject(src_dc, bg_bmp);
+        let mem_dc = CreateCompatibleDC(sdc);
+        let back_bmp = CreateCompatibleBitmap(sdc, sw, sh);
+        let old_buf = SelectObject(mem_dc, back_bmp);
+        SetStretchBltMode(mem_dc, COLORONCOLOR);
+        SetBkMode(mem_dc, TRANSPARENT as i32);
+        ReleaseDC(hwnd, sdc);
+
+        let day_face = wide(if has_anurati { "Anurati" } else { "Segoe UI" });
+        let sub_face = wide(if has_quicksand { "Quicksand Bold" } else { "Segoe UI" });
+        let f_day = CreateFontW(-(sh / 12).max(48), 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, day_face.as_ptr());
+        let f_sub = CreateFontW(-(sh / 34).max(20), 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, sub_face.as_ptr());
+        (src_dc, old_src, mem_dc, back_bmp, old_buf, f_day, f_sub)
+    };
     let state = Box::new(SceneState {
         w: sw,
         h: sh,
         img_w,
         img_h,
         bg_bmp,
+        src_dc,
+        old_src,
+        mem_dc,
+        back_bmp,
+        old_buf,
+        f_day,
+        f_sub,
+        shadow_brush_ready: false,
+        last_minute_key: (0, 0, 0, 0, 0),
+        cached_day: vec![],
+        cached_date: vec![],
+        cached_time: vec![],
         start: Instant::now(),
-        has_anurati,
-        has_quicksand,
-        _font_handles: font_handles,
+        paused: false,
+        font_handles,
     });
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as _);
-        SetTimer(hwnd, TIMER_FRAME, 33, None);
+        SetTimer(hwnd, TIMER_FRAME, FRAME_INTERVAL_MS, None);
     }
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -411,5 +477,22 @@ pub fn run_scene_mode() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_coverage_detects_fullscreen_and_maximized() {
+        // Fullscreen window on primary 1920x1080
+        assert!(is_desktop_covered(false, RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, 1920, 1080));
+        // Maximized browser stopping above taskbar (1032px height)
+        assert!(is_desktop_covered(true, RECT { left: 0, top: 0, right: 1920, bottom: 1032 }, 1920, 1080));
+        // Small normal window
+        assert!(!is_desktop_covered(false, RECT { left: 100, top: 100, right: 900, bottom: 600 }, 1920, 1080));
+        // Maximized window on secondary monitor (does not cover primary)
+        assert!(!is_desktop_covered(true, RECT { left: 1920, top: 0, right: 3840, bottom: 1032 }, 1920, 1080));
     }
 }

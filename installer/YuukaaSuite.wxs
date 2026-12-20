@@ -2,11 +2,11 @@
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="YuukaaSuite (WinRust Custom)"
            Language="1033"
-           Version="0.2.0.0"
+           Version="0.2.1.0"
            Manufacturer="Azis Maulana (Yuukaa Developer)"
            UpgradeCode="B7A9E412-5C3F-4D8E-9A1B-2E6F8C4D1020"
            Scope="perMachine">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of YuukaaSuite is already installed." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of YuukaaSuite is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <Icon Id="YuukaaIcon.ico" SourceFile="..\app.ico" />

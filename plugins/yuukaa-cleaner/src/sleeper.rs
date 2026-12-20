@@ -121,6 +121,29 @@ fn query_working_set(pid: u32) -> u64 {
     }
 }
 
+/// Returns the lowercased executable file name (e.g. `chrome.exe`) for a PID without snapshotting all processes.
+pub fn process_exe_name(pid: u32) -> Option<String> {
+    if pid <= 4 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let name = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+        Some(name.to_ascii_lowercase())
+    }
+}
+
 /// Applies or removes Windows Eco Mode (EcoQoS + Below Normal priority).
 pub fn set_eco_mode(pid: u32, enable: bool, tracked: &mut HashMap<u32, SleepState>) -> Result<(), String> {
     if is_protected_process("", pid, std::process::id()) {
@@ -131,9 +154,10 @@ pub fn set_eco_mode(pid: u32, enable: bool, tracked: &mut HashMap<u32, SleepStat
         if h.is_null() {
             return Err("Access denied (try running as Administrator for elevated apps)".into());
         }
+        // Explicitly set StateMask = 0 when disabling so Windows 11 hybrid CPUs lift EcoQoS immediately.
         let state = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: if enable { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
             StateMask: if enable { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
         };
         let ok = SetProcessInformation(

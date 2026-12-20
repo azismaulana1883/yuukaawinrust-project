@@ -150,9 +150,8 @@ fn close_scene_windows() {
     }
 }
 
-pub fn stop_live_wallpaper(cfg: &mut LiveWallpaperCfg) -> Result<(), String> {
-    cfg.video.clear();
-    cfg.save()?;
+/// Stops any active live video (`rs-wallpaper.exe`) or scene wallpaper windows without clearing saved config.
+pub fn halt_live_wallpaper() {
     close_scene_windows();
     let _ = Command::new("taskkill")
         .args(["/IM", "rs-wallpaper.exe", "/F"])
@@ -161,6 +160,12 @@ pub fn stop_live_wallpaper(cfg: &mut LiveWallpaperCfg) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+pub fn stop_live_wallpaper(cfg: &mut LiveWallpaperCfg) -> Result<(), String> {
+    cfg.video.clear();
+    cfg.save()?;
+    halt_live_wallpaper();
     Ok(())
 }
 

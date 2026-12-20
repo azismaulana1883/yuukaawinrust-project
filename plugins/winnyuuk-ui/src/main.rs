@@ -10,14 +10,14 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW},
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext},
         Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
-        Shell::{BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW},
+        Shell::{BIF_RETURNONLYFSDIRS, BROWSEINFOW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SHBrowseForFolderW, SHGetPathFromIDListW, Shell_NotifyIconW},
         WindowsAndMessaging::*,
     },
 };
@@ -25,6 +25,14 @@ use windows_sys::Win32::{
 use customizer::{BeautifyState, DesktopIconTarget, LiveWallpaperCfg, ThemeFolderInfo};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_TRAY: u32 = WM_APP + 10;
+const IDM_OPEN: usize = 1001;
+const IDM_START_WP: usize = 1002;
+const IDM_STOP_WP: usize = 1003;
+const IDM_DARK: usize = 1004;
+const IDM_ICONS: usize = 1005;
+const IDM_EXIT: usize = 1006;
+const TRAY_TOOLTIP: &str = "WinnYuuk Custom UI — Azis Maulana";
 
 const C_BG: COLORREF = 0x00181311;
 const C_SURFACE: COLORREF = 0x00221B18;
@@ -81,6 +89,7 @@ struct HitBox {
 struct AppState {
     hwnd: HWND,
     dpi: u32,
+    taskbar_created_msg: u32,
     tab: Tab,
     wp: LiveWallpaperCfg,
     theme_info: Option<ThemeFolderInfo>,
@@ -93,17 +102,18 @@ struct AppState {
 }
 
 impl AppState {
-    fn new(hwnd: HWND) -> Self {
+    fn new(hwnd: HWND, taskbar_created_msg: u32) -> Self {
         Self {
             hwnd,
             dpi: 96,
+            taskbar_created_msg,
             tab: Tab::Wallpaper,
             wp: LiveWallpaperCfg::load(),
             theme_info: None,
             icon_target: DesktopIconTarget::ThisPc,
             selected_folder: None,
             beautify: customizer::read_beautify_state(),
-            status: "Ready — WinnYuuk Custom UI. Created by Azis Maulana (Yuukaa Developer)".into(),
+            status: "Ready — WinnYuuk Custom UI (close minimizes to tray).".into(),
             hits: vec![],
             hover: None,
         }
@@ -571,7 +581,7 @@ fn paint_about(state: &mut AppState, hdc: HDC, b: RECT, f_ui: HFONT, f_bold: HFO
     stroke_rect(hdc, card, C_BORDER);
 
     unsafe { SelectObject(hdc, f_title) };
-    draw_text(hdc, "WinnYuuk Custom UI v0.2.0 (Native Win32 Rust)", RECT { left: card.left + state.s(18), top: card.top + state.s(18), right: card.right - state.s(18), bottom: card.top + state.s(44) }, C_TEXT, DT_LEFT | DT_SINGLELINE);
+    draw_text(hdc, "WinnYuuk Custom UI v0.2.10 (Native Win32 Rust)", RECT { left: card.left + state.s(18), top: card.top + state.s(18), right: card.right - state.s(18), bottom: card.top + state.s(44) }, C_TEXT, DT_LEFT | DT_SINGLELINE);
     unsafe { SelectObject(hdc, f_bold) };
     draw_text(hdc, "Created by Azis Maulana (Yuukaa Developer)", RECT { left: card.left + state.s(18), top: card.top + state.s(48), right: card.right - state.s(18), bottom: card.top + state.s(70) }, C_GREEN, DT_LEFT | DT_SINGLELINE);
     unsafe { SelectObject(hdc, f_ui) };
@@ -584,12 +594,78 @@ fn paint_about(state: &mut AppState, hdc: HDC, b: RECT, f_ui: HFONT, f_bold: HFO
     );
 }
 
+fn encode_tray_tip(tip: &str) -> [u16; 128] {
+    let mut buf = [0u16; 128];
+    for (i, c) in tip.encode_utf16().take(buf.len() - 1).enumerate() {
+        buf[i] = c;
+    }
+    buf
+}
+
+fn add_tray_icon(hwnd: HWND) {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = unsafe { LoadIconW(GetModuleHandleW(null()), 1 as _) };
+    nid.szTip = encode_tray_tip(TRAY_TOOLTIP);
+    unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+}
+
+fn remove_tray_icon(hwnd: HWND) {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+}
+
+fn show_tray_menu(state: &mut AppState, hwnd: HWND) {
+    state.beautify = customizer::read_beautify_state();
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        AppendMenuW(menu, MF_STRING, IDM_OPEN, wide("Open WinnYuuk UI").as_ptr());
+        AppendMenuW(menu, MF_STRING, IDM_START_WP, wide("Start / Replay Live Wallpaper").as_ptr());
+        AppendMenuW(menu, MF_STRING, IDM_STOP_WP, wide("Stop Live Wallpaper").as_ptr());
+        let dark_lbl = if state.beautify.dark_mode { "Switch to Light Mode" } else { "Switch to Dark Mode" };
+        AppendMenuW(menu, MF_STRING, IDM_DARK, wide(dark_lbl).as_ptr());
+        let icon_lbl = if state.beautify.show_desktop_icons { "Hide Desktop Icons" } else { "Show Desktop Icons" };
+        AppendMenuW(menu, MF_STRING, IDM_ICONS, wide(icon_lbl).as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, IDM_EXIT, wide("Exit WinnYuuk UI (Stop Wallpaper)").as_ptr());
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, null());
+        DestroyMenu(menu);
+    }
+}
+
+fn restore_from_tray(state: &mut AppState, hwnd: HWND) {
+    state.beautify = customizer::read_beautify_state();
+    unsafe {
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AppState;
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     }
     let state = unsafe { &mut *ptr };
+    if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+        add_tray_icon(hwnd);
+        return 0;
+    }
     match msg {
         WM_ERASEBKGND => 1,
         WM_MOUSEMOVE => {
@@ -644,7 +720,43 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             0
         }
+        WM_CLOSE => {
+            // Keep UI alive in System Tray for both Installer and TravelPack builds.
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
+            0
+        }
+        WM_TRAY => {
+            let ev = (lp & 0xFFFF) as u32;
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                restore_from_tray(state, hwnd);
+            } else if ev == WM_RBUTTONUP {
+                show_tray_menu(state, hwnd);
+            }
+            0
+        }
+        WM_COMMAND => {
+            match wp & 0xFFFF {
+                IDM_OPEN => restore_from_tray(state, hwnd),
+                IDM_START_WP => state.trigger(ActionId::StartWallpaper),
+                IDM_STOP_WP => state.trigger(ActionId::StopWallpaper),
+                IDM_DARK => {
+                    state.beautify = customizer::read_beautify_state();
+                    state.trigger(ActionId::ToggleDarkMode);
+                }
+                IDM_ICONS => {
+                    state.beautify = customizer::read_beautify_state();
+                    state.trigger(ActionId::ToggleDesktopIcons);
+                }
+                IDM_EXIT => {
+                    customizer::halt_live_wallpaper();
+                    unsafe { DestroyWindow(hwnd) };
+                }
+                _ => {}
+            }
+            0
+        }
         WM_DESTROY => {
+            remove_tray_icon(hwnd);
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(ptr));
@@ -683,12 +795,16 @@ fn main() {
     }
     let dark: i32 = 1;
     unsafe { DwmSetWindowAttribute(hwnd, 20, (&dark as *const i32).cast(), 4) };
-    let mut state = Box::new(AppState::new(hwnd));
+    let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
+    let mut state = Box::new(AppState::new(hwnd, taskbar_created));
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi > 0 {
         state.dpi = dpi;
     }
-    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as _) };
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as _);
+        add_tray_icon(hwnd);
+    }
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
@@ -696,5 +812,22 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_tooltip_is_null_terminated_and_truncated() {
+        let short = encode_tray_tip(TRAY_TOOLTIP);
+        assert_eq!(short[127], 0);
+        assert!(short.iter().position(|&c| c == 0).unwrap() < 128);
+
+        let long = "A".repeat(200);
+        let enc = encode_tray_tip(&long);
+        assert_eq!(enc[127], 0);
+        assert_eq!(enc.iter().position(|&c| c == 0), Some(127));
     }
 }

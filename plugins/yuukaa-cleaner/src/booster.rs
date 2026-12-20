@@ -11,6 +11,7 @@ use windows_sys::Win32::{
         SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::{HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA, SetPriorityClass},
     },
+    UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
 };
 
 use crate::sleeper::{self, SleepState};
@@ -38,9 +39,11 @@ pub struct BoostSession {
     pub active: bool,
     pub previous_power_guid: Option<String>,
     pub boosted_pid: Option<u32>,
-    pub auto_eco_pids: Vec<u32>,
+    pub auto_eco_apps: Vec<(u32, String)>,
+    pub last_fg_pid: u32,
+    pub last_fg_exe: String,
+    pub standby_purged: bool,
     pub last_freed_bytes: u64,
-    pub last_trimmed_count: usize,
 }
 
 /// Common background apps suitable for automatic Eco Mode during gaming.
@@ -96,7 +99,69 @@ pub fn trim_ram(exclude_pid: Option<u32>) -> (usize, u64) {
     (trimmed, after.saturating_sub(before))
 }
 
-/// Enables Game Boost: saves power plan, switches to High Performance, trims RAM, sets game priority, and throttles heavy updaters/browsers.
+/// Purges the Windows standby memory list without emptying active app working sets (avoids Alt+Tab page-fault stutter).
+pub fn purge_standby_only() -> (bool, u64) {
+    let before = ram_status().avail_bytes;
+    let ok = winrust_common::mem::purge_standby().is_ok();
+    let after = ram_status().avail_bytes;
+    (ok, after.saturating_sub(before))
+}
+
+fn current_foreground_app() -> (u32, String) {
+    let mut pid = 0u32;
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.is_null() {
+            GetWindowThreadProcessId(fg, &mut pid);
+        }
+    }
+    let exe = sleeper::process_exe_name(pid).unwrap_or_default();
+    (pid, exe)
+}
+
+fn is_foreground_match(pid: u32, exe: &str, fg_pid: u32, fg_exe: &str) -> bool {
+    pid == fg_pid || (!fg_exe.is_empty() && exe == fg_exe)
+}
+
+/// Immediately un-throttles boosted background apps when brought to the foreground via Alt+Tab,
+/// and re-throttles them once another window takes focus. Returns true if any state changed.
+pub fn sync_boost_foreground(session: &mut BoostSession, tracked: &mut HashMap<u32, SleepState>) -> bool {
+    if !session.active || session.auto_eco_apps.is_empty() {
+        return false;
+    }
+    let (fg_pid, fg_exe) = current_foreground_app();
+    if fg_pid == session.last_fg_pid && fg_exe == session.last_fg_exe {
+        return false;
+    }
+    session.last_fg_pid = fg_pid;
+    session.last_fg_exe = fg_exe.clone();
+
+    let mut changed = false;
+    let boosted_pid = session.boosted_pid;
+    for (pid, exe) in &session.auto_eco_apps {
+        if Some(*pid) == boosted_pid {
+            continue;
+        }
+        let in_front = is_foreground_match(*pid, exe, fg_pid, &fg_exe);
+        match (in_front, tracked.get(pid).copied()) {
+            (true, Some(SleepState::EcoMode)) => {
+                if sleeper::set_eco_mode(*pid, false, tracked).is_ok() {
+                    changed = true;
+                }
+            }
+            (false, None) => {
+                if sleeper::set_eco_mode(*pid, true, tracked).is_ok() {
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// Enables Game Boost: saves power plan, switches to High Performance, purges standby cache (without
+/// emptying app working sets), sets game priority, and manages background apps with instant Alt+Tab wake.
 pub fn enable_boost(session: &mut BoostSession, game_pid: Option<u32>, tracked: &mut HashMap<u32, SleepState>) {
     if session.active {
         return;
@@ -108,8 +173,8 @@ pub fn enable_boost(session: &mut BoostSession, game_pid: Option<u32>, tracked: 
         set_power_guid(HIGH_PERF_GUID);
     }
 
-    let (trimmed, freed) = trim_ram(game_pid);
-    session.last_trimmed_count = trimmed;
+    let (purged, freed) = purge_standby_only();
+    session.standby_purged = purged;
     session.last_freed_bytes = freed;
 
     if let Some(pid) = game_pid {
@@ -117,17 +182,21 @@ pub fn enable_boost(session: &mut BoostSession, game_pid: Option<u32>, tracked: 
         session.boosted_pid = Some(pid);
     }
 
+    let (fg_pid, fg_exe) = current_foreground_app();
+    session.last_fg_pid = fg_pid;
+    session.last_fg_exe = fg_exe.clone();
+
     let procs = sleeper::list_processes(tracked);
     for p in procs {
         if p.protected || Some(p.pid) == game_pid {
             continue;
         }
         let lower = p.name.to_ascii_lowercase();
-        if BOOST_ECO_TARGETS.contains(&lower.as_str())
-            && p.state == SleepState::Running
-            && sleeper::set_eco_mode(p.pid, true, tracked).is_ok()
-        {
-            session.auto_eco_pids.push(p.pid);
+        if BOOST_ECO_TARGETS.contains(&lower.as_str()) && p.state == SleepState::Running {
+            let in_front = is_foreground_match(p.pid, &lower, fg_pid, &fg_exe);
+            if in_front || sleeper::set_eco_mode(p.pid, true, tracked).is_ok() {
+                session.auto_eco_apps.push((p.pid, lower));
+            }
         }
     }
     session.active = true;
@@ -141,7 +210,7 @@ pub fn disable_boost(session: &mut BoostSession, tracked: &mut HashMap<u32, Slee
     if let Some(pid) = session.boosted_pid.take() {
         set_process_priority(pid, NORMAL_PRIORITY_CLASS);
     }
-    for pid in session.auto_eco_pids.drain(..) {
+    for (pid, _) in session.auto_eco_apps.drain(..) {
         if tracked.get(&pid).copied() == Some(SleepState::EcoMode) {
             let _ = sleeper::set_eco_mode(pid, false, tracked);
         }
@@ -149,6 +218,9 @@ pub fn disable_boost(session: &mut BoostSession, tracked: &mut HashMap<u32, Slee
     if let Some(prev) = session.previous_power_guid.take() {
         set_power_guid(&prev);
     }
+    session.last_fg_pid = 0;
+    session.last_fg_exe.clear();
+    session.standby_purged = false;
     session.active = false;
 }
 
@@ -209,5 +281,14 @@ mod tests {
     fn ram_status_reports_nonzero() {
         let r = ram_status();
         assert!(r.total_bytes > 0);
+    }
+
+    #[test]
+    fn foreground_match_handles_multiprocess_apps() {
+        assert!(is_foreground_match(123, "chrome.exe", 123, "chrome.exe"));
+        // Renderer child PID differs from browser window PID, but shares executable name.
+        assert!(is_foreground_match(456, "chrome.exe", 123, "chrome.exe"));
+        assert!(!is_foreground_match(456, "chrome.exe", 789, "audition.exe"));
+        assert!(!is_foreground_match(456, "chrome.exe", 789, ""));
     }
 }
