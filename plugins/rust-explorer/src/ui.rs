@@ -726,6 +726,10 @@ pub unsafe fn fit_columns(list: HWND) {
 
 /// This PC shows free and total space where a folder shows date and size.
 pub fn drive_columns(list: HWND, drives: bool) {
+    thread_local! { static LAST: Cell<(usize, i8)> = const { Cell::new((0, -1)) }; }
+    let key = (list as usize, i8::from(drives));
+    if LAST.get() == key { return; }
+    LAST.set(key);
     let date = t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期", es: "Fecha de modificación", de: "Änderungsdatum", fr: "Date de modification", tr: "Değiştirilme tarihi", tw: "修改日期");
     let free = t!("Свободно", "Free space", ja: "空き領域", pt: "Espaço livre", zh: "可用空间");
     let size = t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小", es: "Tamaño", de: "Größe", fr: "Taille", tr: "Boyut", tw: "大小", ko: "크기");
@@ -889,6 +893,7 @@ fn hit(l: &Layout, x: i32, y: i32) -> i32 {
 
 /// Puts the address box inside the pill.
 pub fn place_edit(chrome: HWND) {
+    thread_local! { static LAST: Cell<(usize, i32, i32, i32, i32)> = const { Cell::new((0, 0, 0, 0, 0)) }; }
     unsafe {
         let edit = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit));
         if edit.is_null() { return; }
@@ -896,7 +901,12 @@ pub fn place_edit(chrome: HWND) {
         GetClientRect(chrome, &mut r);
         let p = layout(r.right, 1).pill;
         let eh = sc(20);
-        MoveWindow(edit, p.left + sc(40), (p.top + p.bottom - eh) / 2, (p.right - p.left - sc(40) - sc(16)).max(0), eh, 1);
+        let (x, y, wd, ht) = (p.left + sc(40), (p.top + p.bottom - eh) / 2, (p.right - p.left - sc(40) - sc(16)).max(0), eh);
+        let key = (edit as usize, x, y, wd, ht);
+        if LAST.get() != key {
+            LAST.set(key);
+            MoveWindow(edit, x, y, wd, ht, 1);
+        }
         if GetFocus() != edit { ShowWindow(edit, SW_HIDE); } // the path parts are painted instead until the pill is clicked
     }
 }
@@ -1454,7 +1464,11 @@ pub fn nav_dirty() {
 
 /// Chrome on top, the pane on the left (hidden when the window is narrow), the list takes the rest.
 pub unsafe fn layout_children(cw: i32, ch: i32) {
+    thread_local! { static LAST: Cell<(usize, usize, usize, i32, i32, i32)> = const { Cell::new((0, 0, 0, -1, -1, 0)) }; }
     let (chrome, main_list, glist) = ST.with(|c| c.try_borrow().map_or((ptr::null_mut(), ptr::null_mut(), ptr::null_mut()), |s| (s.tab, s.main_list, s.glist)));
+    let key = (chrome as usize, main_list as usize, glist as usize, cw, ch, sc(100));
+    if LAST.get() == key { return; }
+    LAST.set(key);
     let nav = NAVWND.get() as HWND;
     let (top, status) = (sc(CHROME_H), sc(STATUS_H));
     let nw = if cw > sc(760) { sc(NAV_W) } else { 0 };

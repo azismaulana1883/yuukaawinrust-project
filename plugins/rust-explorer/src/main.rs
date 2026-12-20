@@ -1975,11 +1975,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_TAB => {
                 let s = Box::from_raw(wp as *mut String);
                 if let Some((dir, name)) = parse_tab(s.strip_suffix('\0').unwrap_or(&s)) {
-                    tab_open_or_focus(h, dir);
-                    if let Some(n) = name { select_row(&n); }
                     if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); }
-                    winrust_common::fg::force(h); // a plain SetForegroundWindow is refused when the asking app is not in front (#272)
+                    winrust_common::fg::force(h);
+                    tab_open_or_focus_for_file(h, dir, name.as_deref());
+                    if let Some(ref n) = name { select_row(n); }
+                    let list = ST.with_borrow(|st| st.list);
+                    if !list.is_null() { windows_sys::Win32::Graphics::Gdi::UpdateWindow(list); }
                 }
+                0
+            }
+            winrust_common::fg::WM_FORCE => { winrust_common::fg::take_foreground(h); 0 }
+            shellwin::WM_SHELL_NAV if !desk() => {
+                let (dir, tabs) = ST.with_borrow(|st| (st.dir.clone(), st.tabs.clone()));
+                shellwin::sync_tabs(h as isize, &dir, &tabs);
                 0
             }
             ui::WM_UI => on_ui(h, wp, lp),

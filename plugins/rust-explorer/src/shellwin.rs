@@ -5,7 +5,7 @@
 //! Only a window that already exists when the app calls is found: when there is none, Windows starts the folder's handler and
 //! waits 20 s for a window of its own that never comes. So the always-running desktop process also registers stand-ins for
 //! the common folders (Downloads...); their `SelectItem` opens a real window on the file.
-use std::{cell::RefCell, ffi::c_void, os::windows::{ffi::OsStrExt, process::CommandExt}, path::{Path, PathBuf}, sync::Mutex};
+use std::{cell::RefCell, ffi::c_void, os::windows::{ffi::OsStrExt, process::CommandExt}, path::{Path, PathBuf}, sync::atomic::{AtomicBool, Ordering::Relaxed}};
 use windows::{
     core::*,
     Win32::{
@@ -17,15 +17,15 @@ use windows::{
 
 /// Posted to the window when the shell wants a file selected: lp = Box<PathBuf>. The shell calls us on an RPC thread, so the UI does the work.
 pub const WM_SHELL_SELECT: u32 = WM_APP + 6;
+/// Posted to sync `IShellWindows` tab entries on the UI thread after paint/selection completes.
+pub const WM_SHELL_NAV: u32 = WM_APP + 13;
 
-struct Reg { sw: IShellWindows, cookie: i32, live: bool, desktop_pidl: bool } // live: the window whose folder changes (not a stand-in)
+struct Reg { sw: IShellWindows, cookie: i32, live: bool, desktop_pidl: bool, key: String }
 thread_local! { static REG: RefCell<Vec<Reg>> = const { RefCell::new(Vec::new()) }; }
-static DIR: Mutex<String> = Mutex::new(String::new());
+static NAV_PENDING: AtomicBool = AtomicBool::new(false);
 
 fn nope<T>() -> Result<T> { Err(E_NOTIMPL.into()) }
-fn url(dir: &str) -> String { format!("file:///{}", cur(dir).replace('\\', "/")) }
-/// The folder an entry stands for: its own, or (empty) the one the live window shows now.
-fn cur(dir: &str) -> String { if dir.is_empty() { DIR.lock().unwrap().clone() } else { dir.to_string() } }
+fn url(dir: &str) -> String { format!("file:///{}", dir.replace('\\', "/")) }
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> { s.encode_wide().chain([0]).collect() }
 
 pub(crate) fn norm_dir_key(s: &str) -> String {
@@ -62,28 +62,19 @@ fn pidl_variant(dir: &Path, desktop_pidl: bool) -> Option<VARIANT> {
     }
 }
 
-fn add(hwnd: isize, dir: &Path, resident: bool, desktop_pidl: bool) -> Result<()> {
+fn add(hwnd: isize, dir: &Path, key: String, resident: bool, desktop_pidl: bool) -> Result<()> {
     unsafe {
         let location = pidl_variant(dir, desktop_pidl).ok_or(E_INVALIDARG)?;
         let sw: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)?;
-        let me: IWebBrowser2 = Browser { hwnd, dir: if resident { dir.to_string_lossy().into_owned() } else { String::new() }, resident }.into();
+        let me: IWebBrowser2 = Browser { hwnd, dir: dir.to_string_lossy().into_owned(), resident }.into();
         let cookie = sw.Register(&me.cast::<IDispatch>()?, hwnd as i32, SWC_BROWSER)?;
         if let Err(err) = sw.OnNavigate(cookie, &location) {
             let _ = sw.Revoke(cookie);
             return Err(err);
         }
-        REG.with_borrow_mut(|r| r.push(Reg { sw, cookie, live: !resident, desktop_pidl }));
+        REG.with_borrow_mut(|r| r.push(Reg { sw, cookie, live: !resident, desktop_pidl, key }));
     }
     Ok(())
-}
-
-/// Registers the window (call once, after the folder is shown, on the UI thread).
-pub fn register(hwnd: isize) {
-    let dir = DIR.lock().unwrap().clone();
-    // Keep the canonical ID for other shell callers, and the desktop-parsed ID for Chromium.
-    for desktop_pidl in [false, true] {
-        let _ = add(hwnd, Path::new(&dir), false, desktop_pidl);
-    }
 }
 
 /// The always-running desktop process: stand-ins for `dirs`, so "Show in folder" there opens a window on the file.
@@ -92,23 +83,62 @@ pub fn register_resident(dirs: &[PathBuf]) {
     let h = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, None, None) };
     if let Ok(h) = h {
         for dir in dirs {
+            let key = norm_dir_key(&dir.to_string_lossy());
             for desktop_pidl in [false, true] {
-                let _ = add(h.0 as isize, dir, true, desktop_pidl);
+                let _ = add(h.0 as isize, dir, key.clone(), true, desktop_pidl);
             }
         }
     }
 }
 
-/// The window now shows `dir`: the shell matches later requests against it.
-pub fn navigated(dir: &Path) {
-    *DIR.lock().unwrap() = dir.to_string_lossy().into_owned();
-    REG.with_borrow(|rs| {
-        for r in rs.iter().filter(|r| r.live) {
-            if let Some(location) = pidl_variant(dir, r.desktop_pidl) {
-                unsafe { let _ = r.sw.OnNavigate(r.cookie, &location); }
+/// Coalesces `IShellWindows` synchronization until after UI load, selection, and paint finish.
+pub fn schedule_nav(hwnd: isize) {
+    if !NAV_PENDING.swap(true, Relaxed) {
+        unsafe { let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_SHELL_NAV, WPARAM(0), LPARAM(0)); }
+    }
+}
+
+fn is_shell_dir_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    !s.is_empty() && s != crate::THIS_PC && s != crate::BIN && !s.starts_with("::") && !crate::sh::is_portable(&p.to_path_buf())
+}
+
+/// Keeps every open tab folder registered in `IShellWindows`, adding/revoking only tabs that changed.
+pub fn sync_tabs(hwnd: isize, active_dir: &Path, tabs: &[PathBuf]) {
+    NAV_PENDING.store(false, Relaxed);
+    let mut desired: Vec<(String, PathBuf)> = Vec::new();
+    let mut push = |p: &Path| {
+        if !is_shell_dir_path(p) { return; }
+        let key = norm_dir_key(&p.to_string_lossy());
+        if !desired.iter().any(|(k, _)| k == &key) {
+            desired.push((key, p.to_path_buf()));
+        }
+    };
+    push(active_dir);
+    for t in tabs {
+        push(t);
+    }
+
+    REG.with_borrow_mut(|rs| {
+        let mut i = 0;
+        while i < rs.len() {
+            if rs[i].live && !desired.iter().any(|(k, _)| k == &rs[i].key) {
+                let r = rs.swap_remove(i);
+                unsafe { let _ = r.sw.Revoke(r.cookie); }
+            } else {
+                i += 1;
             }
         }
     });
+
+    for (key, path) in desired {
+        for desktop_pidl in [false, true] {
+            let exists = REG.with_borrow(|rs| rs.iter().any(|r| r.live && r.key == key && r.desktop_pidl == desktop_pidl));
+            if !exists {
+                let _ = add(hwnd, &path, key.clone(), false, desktop_pidl);
+            }
+        }
+    }
 }
 
 pub fn revoke() {
@@ -192,8 +222,13 @@ impl IShellView_Impl for View_Impl {
     fn AddPropertySheetPages(&self, _: u32, _: LPFNSVADDPROPSHEETPAGE, _: LPARAM) -> Result<()> { nope() }
     fn SaveViewState(&self) -> Result<()> { Ok(()) }
     fn SelectItem(&self, pidl: *const ITEMIDLIST, _flags: u32) -> Result<()> {
-        let path = item_path(pidl, &cur(&self.dir)).ok_or(E_FAIL)?;
+        let path = item_path(pidl, &self.dir).ok_or(E_FAIL)?;
         if self.resident {
+            if let (Some(dir), Some(name)) = (path.parent(), path.file_name())
+                && crate::send_tab_to_open_window(dir, Some(&name.to_string_lossy()))
+            {
+                return Ok(());
+            }
             let exe = std::env::current_exe().map_err(|_| E_FAIL)?;
             std::process::Command::new(exe).raw_arg(format!("/select,\"{}\"", path.display())).spawn().map_err(|_| E_FAIL)?;
         } else {

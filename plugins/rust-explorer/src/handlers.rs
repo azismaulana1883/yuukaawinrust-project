@@ -93,8 +93,7 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
             dirs.extend(pins::load(&[]));
             shellwin::register_resident(&dirs);
         } else {
-            shellwin::navigated(&cur_dir());
-            shellwin::register(h as isize);
+            shellwin::schedule_nav(h as isize);
         }
         0
 }

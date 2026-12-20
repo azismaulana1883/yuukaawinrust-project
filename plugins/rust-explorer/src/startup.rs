@@ -95,12 +95,11 @@ pub(super) fn parse_tab(s: &str) -> Option<(PathBuf, Option<String>)> {
     (!dir.is_empty()).then(|| (dir.into(), (!name.is_empty()).then(|| name.to_string())))
 }
 
-/// Hands this start's folder to the open window as a new tab; false = there is none, or it does not answer.
-pub(super) fn give_to_open_window() -> bool {
+/// Sends `(dir, name)` directly to an already-open `RustExplorer` window as a tab/selection via `WM_COPYDATA`.
+pub(super) fn send_tab_to_open_window(dir: &Path, name: Option<&str>) -> bool {
     use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
-    let (dir, name) = window_target();
-    let dir = if this_pc(&dir) || sh::is_portable(&dir) { dir } else { std::path::absolute(&dir).unwrap_or(dir) };
-    let text = w(&format!("{}\0{}", dir.display(), name.unwrap_or_default()));
+    let abs = if this_pc(dir) || sh::is_portable(&dir.to_path_buf()) { dir.to_path_buf() } else { std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()) };
+    let text = w(&format!("{}\0{}", abs.display(), name.unwrap_or_default()));
     unsafe {
         let open = FindWindowW(w("RustExplorer").as_ptr(), ptr::null());
         if open.is_null() { return false; }
@@ -113,22 +112,45 @@ pub(super) fn give_to_open_window() -> bool {
     }
 }
 
-/// Another app asked the shell to show `p` in a folder window (SHOpenFolderAndSelectItems): open its folder here, select it, come to front.
+/// Hands this start's folder to the open window as a new tab; false = there is none, or it does not answer.
+pub(super) fn give_to_open_window() -> bool {
+    let (dir, name) = window_target();
+    send_tab_to_open_window(&dir, name.as_deref())
+}
+
+/// Another app asked the shell to show `p` in a folder window (SHOpenFolderAndSelectItems): focus/open its tab, highlight `p`.
 pub(super) fn shell_select(h: isize, p: PathBuf) {
     let h = h as HWND;
     let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return };
-    if !cur_dir().as_os_str().eq_ignore_ascii_case(dir.as_os_str()) { load(h, dir.to_path_buf()); }
-    select_row(&name.to_string_lossy());
     unsafe {
         if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); }
-        winrust_common::fg::force(h); // a plain SetForegroundWindow is refused when the asking app is not in front (#272)
+        winrust_common::fg::force(h); // bring window up immediately before/while loading (#272)
     }
+    let name_str = name.to_string_lossy().into_owned();
+    tab_open_or_focus_for_file(h, dir.to_path_buf(), Some(&name_str));
+    select_row(&name_str);
+    unsafe { windows_sys::Win32::Graphics::Gdi::UpdateWindow(ST.with_borrow(|st| st.list)); }
 }
 
-/// Selects and scrolls to the row called `name` in the current folder.
+/// Selects and scrolls to the row called `name` in the current folder (unfolding its date group if needed).
 pub(super) fn select_row(name: &str) {
-    let (list, i) = ST.with_borrow(|st| (st.list, st.rows.iter().position(|r| r.name.eq_ignore_ascii_case(name))));
-    let Some(i) = i else { return };
+    let (list, mut idx, hidden_bucket) = ST.with_borrow(|st| {
+        let i = st.rows.iter().position(|r| !r.hdr && r.name.eq_ignore_ascii_case(name));
+        let b = if i.is_none() {
+            st.hidden.iter().position(|v| v.iter().any(|r| r.name.eq_ignore_ascii_case(name)))
+        } else {
+            None
+        };
+        (st.list, i, b)
+    });
+    if idx.is_none()
+        && let Some(b) = hidden_bucket
+    {
+        let h = unsafe { GetParent(list) };
+        toggle_collapse(h, b);
+        idx = ST.with_borrow(|st| st.rows.iter().position(|r| !r.hdr && r.name.eq_ignore_ascii_case(name)));
+    }
+    let Some(i) = idx else { return };
     unsafe {
         let mut it: LVITEMW = std::mem::zeroed();
         it.stateMask = LVIS_SELECTED | LVIS_FOCUSED;

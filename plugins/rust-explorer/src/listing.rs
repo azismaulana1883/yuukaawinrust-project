@@ -20,20 +20,53 @@ pub(super) fn name_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// Folders first (unless "Folders first" is off in the folder's menu, #162); inside each group by the column (0 name, 1 size, 2 modified), ties by name.
 /// With `grouped` the rows are then ordered by date bucket, so each date heading is followed by its files.
+/// Precomputes UTF-16 name keys (and Type text when sorting by Type) once per row so `O(N log N)` comparisons never allocate.
 pub(super) fn sort_rows(rows: &mut [Row], col: usize, asc: bool, grouped: bool) {
     fn key(r: &Row) -> &str { r.name.rsplit('\\').next().unwrap_or("") }
-    let mixed = !desk() && mixed_marker().exists();
-    rows.sort_by(|a, b| {
-        let o = match col { 1 => a.time.cmp(&b.time), 2 => type_text(&a.name, a.dir).cmp(&type_text(&b.name, b.dir)), 3 => a.size.cmp(&b.size), _ => name_cmp(key(a), key(b)) };
-        let dirs = if mixed { std::cmp::Ordering::Equal } else { (!a.dir).cmp(&!b.dir) };
-        dirs.then(if asc { o } else { o.reverse() }).then_with(|| name_cmp(key(a), key(b)))
-    });
-    // grouped by date: the groups are contiguous (the stable sort keeps the order above inside each one)
-    if grouped {
-        bucket_refresh();
-        rows.sort_by(|a, b| bucket(a.time).cmp(&bucket(b.time)));
+    if grouped { bucket_refresh(); }
+    let n = rows.len();
+    if n <= 1 {
+        for r in rows { r.grp = if grouped { bucket(r.time) as i8 } else { -1 }; }
+        return;
     }
-    for r in rows { r.grp = if grouped { bucket(r.time) as i8 } else { -1 }; }
+    let mixed = !desk() && mixed_marker().exists();
+    let names_u16: Vec<Vec<u16>> = rows.iter().map(|r| key(r).encode_utf16().chain(std::iter::once(0)).collect()).collect();
+    let types: Vec<String> = if col == 2 { rows.iter().map(|r| type_text(&r.name, r.dir)).collect() } else { Vec::new() };
+    let buckets: Vec<i32> = if grouped { rows.iter().map(|r| bucket(r.time)).collect() } else { Vec::new() };
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&ai, &bi| {
+        let (a, b) = (&rows[ai], &rows[bi]);
+        let grp_ord = if grouped { buckets[ai].cmp(&buckets[bi]) } else { std::cmp::Ordering::Equal };
+        let dirs = if mixed { std::cmp::Ordering::Equal } else { (!a.dir).cmp(&!b.dir) };
+        let cmp_name = || (unsafe { windows_sys::Win32::UI::Shell::StrCmpLogicalW(names_u16[ai].as_ptr(), names_u16[bi].as_ptr()) }).cmp(&0);
+        let col_ord = match col {
+            1 => a.time.cmp(&b.time),
+            2 => types[ai].cmp(&types[bi]),
+            3 => a.size.cmp(&b.size),
+            _ => cmp_name(),
+        };
+        let o = if asc { col_ord } else { col_ord.reverse() };
+        grp_ord.then(dirs).then(o).then_with(cmp_name)
+    });
+    let mut placed = vec![false; n];
+    for i in 0..n {
+        if placed[i] || order[i] == i {
+            placed[i] = true;
+            continue;
+        }
+        let mut cur = i;
+        while !placed[cur] {
+            placed[cur] = true;
+            let next = order[cur];
+            if !placed[next] {
+                rows.swap(cur, next);
+                cur = next;
+            }
+        }
+    }
+    for (r, &old_idx) in rows.iter_mut().zip(order.iter()) {
+        r.grp = if grouped { buckets[old_idx] as i8 } else { -1 };
+    }
 }
 
 /// The date headings of "Group by date", in bucket order: shown above the rows of each group.
@@ -376,6 +409,7 @@ pub(super) unsafe fn fill_icon_groups(list: HWND, keep: bool) {
     unsafe {
         if keep { put(list, LVM_GETORIGIN, 0, &mut was as *mut _ as isize); }
         put(list, LVM_DELETEALLITEMS, 0, 0);
+        put(list, WM_SETREDRAW, 0, 0);
         put(list, LVM_ENABLEGROUPVIEW, 0, 0);
         for b in 0..8usize { put(list, LVM_REMOVEGROUP, b + 1, 0); }
         for b in 0..8usize {
@@ -403,6 +437,7 @@ pub(super) unsafe fn fill_icon_groups(list: HWND, keep: bool) {
             put(list, LVM_INSERTITEMW, 0, &it as *const _ as isize);
         }
         put(list, LVM_ENABLEGROUPVIEW, 1, 0);
+        put(list, WM_SETREDRAW, 1, 0);
         ui::fit_group_metrics(list); // every heading row (folded or not) is one ROW_H tall
         for b in 0..8usize {
             if collapsed & (1 << b) == 0 { continue; }
@@ -414,6 +449,7 @@ pub(super) unsafe fn fill_icon_groups(list: HWND, keep: bool) {
             g.state = LVGS_COLLAPSIBLE | LVGS_COLLAPSED;
             put(list, LVM_SETGROUPINFO, b + 1, &g as *const _ as isize);
         }
+        InvalidateRect(list, ptr::null(), 0);
     }
     if keep {
         let mut now = POINT { x: 0, y: 0 };
@@ -455,8 +491,11 @@ pub(super) fn load(h: HWND, dir: PathBuf) {
         }
     }
     unsafe { SetWindowTextW(edit, w(&address_text(&dir)).as_ptr()) };
-    shellwin::navigated(&dir);
-    if !desk() { list_view(list, this_pc(&dir)); ui::place_edit(tab); }
+    if !desk() {
+        shellwin::schedule_nav(h as isize);
+        list_view(list, this_pc(&dir));
+        ui::place_edit(tab);
+    }
     tab_text(tab, active, &label(&dir), false);
     ui::nav_dirty(); // the pane highlights where we are
     reset_thumbs();
@@ -496,6 +535,28 @@ fn came_from_names_the_child_we_left() {
     assert_eq!(of(r"C:\a\b\c", r"C:\a").as_deref(), Some("b"));
     assert_eq!(of(r"C:\a", r"C:\a"), None);
     assert_eq!(of(r"C:\a", r"C:\a\b"), None);
+}
+
+#[cfg(test)]
+#[test]
+fn sort_rows_precomputed_keys_match_explorer_order() {
+    let mk = |name: &str, dir: bool, time: u64, size: u64| Row { name: name.into(), dir, size, time, icon: -1, thumb: -2, hdr: false, grp: -1 };
+    let mut rows = vec![
+        mk("file10.txt", false, 200, 10),
+        mk("file2.txt", false, 100, 20),
+        mk("docs", true, 50, 0),
+        mk("alpha.png", false, 300, 5),
+    ];
+    sort_rows(&mut rows, 0, true, false);
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, vec!["docs", "alpha.png", "file2.txt", "file10.txt"]);
+
+    // Type sort (col 2) keeps folders first and breaks ties naturally.
+    sort_rows(&mut rows, 2, true, false);
+    assert_eq!(rows[0].name, "docs");
+    assert_eq!(rows[1].name, "alpha.png");
+    assert_eq!(rows[2].name, "file2.txt");
+    assert_eq!(rows[3].name, "file10.txt");
 }
 
 pub(super) fn list_view(list: HWND, drives: bool) {

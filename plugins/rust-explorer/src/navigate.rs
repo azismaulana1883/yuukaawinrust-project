@@ -172,9 +172,17 @@ fn push_and_activate_tab(h: HWND, dir: PathBuf) {
 /// Opens a new tab navigated to Home (`%USERPROFILE%`).
 pub(super) fn tab_new(h: HWND) { push_and_activate_tab(h, home_dir()); }
 
-/// Focuses an existing tab matching `dir` (reloading its contents), or opens `dir` in a new tab.
-pub(super) fn tab_open_or_focus(h: HWND, dir: PathBuf) {
+/// Focuses an existing tab matching `dir`, skipping reload when `dir` is already active, unchanged, and holds `file`.
+pub(super) fn tab_open_or_focus_for_file(h: HWND, dir: PathBuf, file: Option<&str>) {
     if let Some(i) = ST.with_borrow(|st| find_tab_index(&st.tabs, &dir)) {
+        let already_shown = ST.with_borrow(|st| {
+            st.active == i
+                && !ui::searching()
+                && file.is_none_or(|f| st.rows.iter().chain(st.hidden.iter().flatten()).any(|r| !r.hdr && r.name.eq_ignore_ascii_case(f)))
+        }) && changed_at(&dir) == SEEN_CHANGE.get();
+        if already_shown {
+            return;
+        }
         tab_select(h, i);
     } else {
         push_and_activate_tab(h, dir);
@@ -212,7 +220,7 @@ pub(super) fn tab_close_at(h: HWND, i: usize) {
     });
     match was_active {
         Some(true) => { let a = ST.with_borrow(|st| st.active); tab_select(h, a); }
-        Some(false) => tab_text(tab, 0, "", false),
+        Some(false) => { tab_text(tab, 0, "", false); shellwin::schedule_nav(h as isize); }
         None => {}
     }
 }
