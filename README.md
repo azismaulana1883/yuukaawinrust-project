@@ -13,7 +13,7 @@ Stock Windows components (`explorer.exe`, Windows Search, Task Manager, Edge/Web
 |---|---|---|---|
 | **Desktop Shell & Taskbar** (`topbar` + `rust-explorer`) | `explorer.exe` (~366 MB RAM) | ~46 MB RAM total shell | 1.68 MB + 7.24 MB |
 | **Task Manager** (`rtaskmgr-win32`) | Windows Taskmgr | ~21 MB RAM | 1.46 MB |
-| **System Cleaner & Booster** (`YuukaaCleaner`) | CCleaner / Electron tools (100–300 MB) | ~13.9 MB RAM | 0.50 MB |
+| **System Cleaner & Booster + HUD** (`YuukaaCleaner`) | CCleaner / Electron tools (100–300 MB) | ~13.9 MB RAM | 0.53 MB |
 | **Live Scene Wallpaper** (`WinnYuukUI --scene`) | Wallpaper Engine / WebView | ~11.7 MB RAM | 1.13 MB |
 | **Snipping Tool + Print** (`YuukaaSnip`) | Windows Snipping Tool | Lightweight Win32 GDI | 0.40 MB |
 | **Disk Health SMART** (`YuukaaDiskHealth`) | CrystalDiskInfo / Heavy GUIs | Lightweight Win32 IOCTL | 0.29 MB |
@@ -35,7 +35,7 @@ Stock Windows components (`explorer.exe`, Windows Search, Task Manager, Edge/Web
   - **Smart Drive Analyzer**: Select any partition (`C:`, `D:`, `E:`, `F:`, `G:`, etc.) with live streaming results & progress bar to find safe-to-delete junk while skipping protected Windows folders.
   - **Optimize & Defrag**: Auto-detects **SSD/NVMe** (runs **TRIM**) vs **HDD** (runs **Defrag**), plus DNS Flush & DISM WinSxS cleanup.
   - **App Sleeper**: Windows Eco Mode (EcoQoS) & protected process Suspend/Resume (`NtSuspendProcess`/`NtResumeProcess`) with automatic wake-on-exit.
-  - **Game Booster**: Reversible High Performance power plan, standby memory purge (avoids Alt+Tab working-set page faults), and instant Alt+Tab foreground wake for multi-process apps.
+  - **Game Booster + HUD Overlay (`v0.2.4`)**: Reversible High Performance power plan, standby memory purge (avoids Alt+Tab working-set page faults), instant Alt+Tab foreground wake, and a compact top-right performance HUD (`FPS`, `CPU % / Temp`, `RAM`, `GPU % & Temp`) supporting both RivaTuner (`RTSSSharedMemoryV2`) / MSI Afterburner / HWiNFO shared memory and native anti-cheat-safe click-through overlay (NVML + ETW `DxgKrnl`).
   - **System Tray Mode**: Installed version minimizes to System Tray on close with right-click quick actions (*Open*, *Quick Trim RAM*, *Game Boost*, *Wake All*, *Exit*).
 - **`WinnYuukUI.exe` — WinnYuuk Custom UI** (`plugins/winnyuuk-ui`):
   - **Live Video & Scene Wallpaper**: Hardware-decoded `.mp4`/`.mkv`/`.webm`/`.wmv` via `rs-wallpaper.exe`, plus Wallpaper Engine `scene.pkg` extraction for both embedded `TEXB0004` 4K MP4 videos and static PNG/JPG artwork with animated sway + live Day/Date/Clock (`--scene`, pauses under fullscreen/maximized windows).

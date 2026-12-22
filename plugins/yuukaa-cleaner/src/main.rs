@@ -4,6 +4,7 @@
 
 mod booster;
 mod cleaner;
+mod hud;
 mod optimizer;
 mod sleeper;
 
@@ -30,6 +31,7 @@ use windows_sys::Win32::{
 
 use booster::{BoostSession, RamStatus};
 use cleaner::{CleanCategory, CleanReport, SmartJunkItem, SmartProgress, format_bytes};
+use hud::HudController;
 use optimizer::DriveOptEntry;
 use sleeper::{ProcessEntry, SleepState};
 
@@ -44,6 +46,7 @@ const IDM_OPEN: usize = 2001;
 const IDM_TRIM: usize = 2002;
 const IDM_BOOST: usize = 2003;
 const IDM_WAKE: usize = 2004;
+const IDM_HUD: usize = 2006;
 const IDM_EXIT: usize = 2005;
 
 // Utilitarian dark slate palette (BGR for Win32 COLORREF: 0x00BBGGRR).
@@ -98,6 +101,7 @@ enum ActionId {
     WakeSelected,
     WakeAll,
     ToggleBoost,
+    ToggleHud,
     TrimRam,
     RestoreDefaults,
 }
@@ -138,6 +142,7 @@ struct AppState {
     selected_proc_idx: Option<usize>,
     selected_game_pid: Option<u32>,
     boost: BoostSession,
+    hud: HudController,
     ram: RamStatus,
     scroll_y: i32,
     busy: bool,
@@ -173,6 +178,7 @@ impl AppState {
             selected_proc_idx: None,
             selected_game_pid: None,
             boost: BoostSession::default(),
+            hud: HudController::default(),
             ram: booster::ram_status(),
             scroll_y: 0,
             busy: false,
@@ -367,7 +373,23 @@ impl AppState {
                     unsafe { PostMessageW(hwnd as HWND, WM_WORKER_DONE, 0, 0) };
                 });
             }
+            ActionId::ToggleHud => {
+                if self.hud.active {
+                    self.hud.stop();
+                    self.status = "Game HUD Overlay OFF.".into();
+                } else {
+                    self.hud.start();
+                    self.status = if HudController::rtss_running() {
+                        "Game HUD Overlay ON (top-right + RivaTuner RTSS OSD active).".into()
+                    } else if HudController::is_elevated() {
+                        "Game HUD Overlay ON (top-right corner, live ETW Game FPS active).".into()
+                    } else {
+                        "Game HUD Overlay ON (top-right) — run as Admin or open RivaTuner (RTSS) for live FPS.".into()
+                    };
+                }
+            }
             ActionId::RestoreDefaults => {
+                self.hud.stop();
                 booster::disable_boost(&mut self.boost, &mut self.tracked_sleep);
                 let n = sleeper::wake_all(&mut self.tracked_sleep);
                 self.procs = sleeper::list_processes(&self.tracked_sleep);
@@ -813,6 +835,7 @@ fn paint_booster(state: &mut AppState, hdc: HDC, b: RECT, f_ui: HFONT, f_bold: H
     let by = box_rc.top + state.s(66);
     draw_button(state, hdc, RECT { left: box_rc.left + state.s(14), top: by, right: box_rc.left + state.s(164), bottom: by + bh }, if state.boost.active { "Disable Boost" } else { "Enable Game Boost" }, ActionId::ToggleBoost, true, f_bold);
     draw_button(state, hdc, RECT { left: box_rc.left + state.s(174), top: by, right: box_rc.left + state.s(284), bottom: by + bh }, "Trim RAM Now", ActionId::TrimRam, false, f_ui);
+    draw_button(state, hdc, RECT { left: box_rc.left + state.s(294), top: by, right: box_rc.left + state.s(446), bottom: by + bh }, if state.hud.active { "HUD Overlay: ON" } else { "HUD Overlay: OFF" }, ActionId::ToggleHud, state.hud.active, f_bold);
 
     unsafe { SelectObject(hdc, f_small) };
     let target_txt = match state.selected_game_pid.and_then(|pid| state.procs.iter().find(|p| p.pid == pid)) {
@@ -898,7 +921,7 @@ fn paint_about(state: &mut AppState, hdc: HDC, b: RECT, f_ui: HFONT, f_bold: HFO
     stroke_rect(hdc, card, C_BORDER);
 
     unsafe { SelectObject(hdc, f_title) };
-    draw_text(hdc, "YuukaaCleaner v0.2.0 (x64 / x86 Native Win32 Rust)", RECT { left: card.left + state.s(18), top: card.top + state.s(18), right: card.right - state.s(18), bottom: card.top + state.s(44) }, C_TEXT, DT_LEFT | DT_SINGLELINE);
+    draw_text(hdc, "YuukaaCleaner v0.2.4 (x64 Native Win32 Rust)", RECT { left: card.left + state.s(18), top: card.top + state.s(18), right: card.right - state.s(18), bottom: card.top + state.s(44) }, C_TEXT, DT_LEFT | DT_SINGLELINE);
 
     unsafe { SelectObject(hdc, f_bold) };
     draw_text(hdc, "Created by Azis Maulana (Yuukaa Developer)", RECT { left: card.left + state.s(18), top: card.top + state.s(48), right: card.right - state.s(18), bottom: card.top + state.s(70) }, C_ACCENT, DT_LEFT | DT_SINGLELINE);
@@ -906,7 +929,7 @@ fn paint_about(state: &mut AppState, hdc: HDC, b: RECT, f_ui: HFONT, f_bold: HFO
     unsafe { SelectObject(hdc, f_ui) };
     draw_text(
         hdc,
-        "Built with pure Rust + Win32 API (no Electron, no WebView, no telemetry).\n\n- Analyze & Clean: temp, browser cache, NVIDIA & Windows Update old installers + disk analyzer\n- Optimize & Defrag: smart TRIM for SSD/NVMe, Defrag for HDD, DNS flush & DISM WinSxS cleanup\n- App Sleeper: Windows Eco Mode & protected process suspend/resume\n- Game Boost: reversible High Performance power plan, RAM trim, and background Eco throttling",
+        "Built with pure Rust + Win32 API (no Electron, no WebView, no telemetry).\n\n- Analyze & Clean: temp, browser cache, NVIDIA & Windows Update old installers + disk analyzer\n- Optimize & Defrag: smart TRIM for SSD/NVMe, Defrag for HDD, DNS flush & DISM WinSxS cleanup\n- App Sleeper: Windows Eco Mode & protected process suspend/resume\n- Game Boost + HUD: High Performance power plan, Alt+Tab wake, top-right FPS/CPU/RAM/GPU HUD & RTSS support",
         RECT { left: card.left + state.s(18), top: card.top + state.s(78), right: card.right - state.s(18), bottom: card.top + state.s(222) },
         C_MUTED,
         DT_LEFT | DT_WORDBREAK,
@@ -953,6 +976,8 @@ fn show_tray_menu(state: &AppState, hwnd: HWND) {
         AppendMenuW(menu, MF_STRING, IDM_TRIM, wide("Quick Trim RAM").as_ptr());
         let boost_lbl = if state.boost.active { "Disable Game Boost" } else { "Enable Game Boost" };
         AppendMenuW(menu, MF_STRING, IDM_BOOST, wide(boost_lbl).as_ptr());
+        let hud_lbl = if state.hud.active { "Hide Game HUD Overlay" } else { "Show Game HUD Overlay" };
+        AppendMenuW(menu, MF_STRING, IDM_HUD, wide(hud_lbl).as_ptr());
         AppendMenuW(menu, MF_STRING, IDM_WAKE, wide("Wake All Sleeping Apps").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, IDM_EXIT, wide("Exit YuukaaCleaner").as_ptr());
@@ -1137,6 +1162,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 IDM_TRIM => state.trigger(ActionId::TrimRam),
                 IDM_BOOST => state.trigger(ActionId::ToggleBoost),
+                IDM_HUD => state.trigger(ActionId::ToggleHud),
                 IDM_WAKE => state.trigger(ActionId::WakeAll),
                 IDM_EXIT => unsafe {
                     DestroyWindow(hwnd);
@@ -1146,6 +1172,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_DESTROY => {
+            state.hud.stop();
             remove_tray_icon(hwnd);
             booster::disable_boost(&mut state.boost, &mut state.tracked_sleep);
             sleeper::wake_all(&mut state.tracked_sleep);
