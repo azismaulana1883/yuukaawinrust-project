@@ -68,7 +68,9 @@ members = [
     "plugins/yuukaa-cleaner",
     "plugins/yuukaa-snip",
     "plugins/yuukaa-disk-health",
+    "plugins/yuukaa-guard",
     "plugins/winnyuuk-ui",
+    "plugins/yuukaa-toolbox",
 ]
 # Stay separate projects with their own target\ and Cargo.lock, because they need panic = "unwind" (the profile below is
 # shared by every member): rust-search's service threads must not take the process down.

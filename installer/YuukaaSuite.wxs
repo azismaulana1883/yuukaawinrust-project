@@ -2,7 +2,7 @@
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="YuukaaSuite (WinRust Custom)"
            Language="1033"
-           Version="0.2.4.0"
+           Version="0.2.7.3"
            Manufacturer="Azis Maulana (Yuukaa Developer)"
            UpgradeCode="B7A9E412-5C3F-4D8E-9A1B-2E6F8C4D1020"
            Scope="perMachine">
@@ -22,6 +22,7 @@
           <File Id="YuukaaCleanerExe" Source="..\dist\TravelPack\YuukaaSuite-Portable-x64\YuukaaCleaner.exe" KeyPath="yes" />
           <File Id="YuukaaSnipExe" Source="..\dist\TravelPack\YuukaaSuite-Portable-x64\YuukaaSnip.exe" />
           <File Id="YuukaaDiskHealthExe" Source="..\dist\TravelPack\YuukaaSuite-Portable-x64\YuukaaDiskHealth.exe" />
+          <File Id="YuukaaGuardExe" Source="..\dist\TravelPack\YuukaaSuite-Portable-x64\YuukaaGuard.exe" />
           <File Id="RustExplorerExe" Source="..\dist\TravelPack\YuukaaSuite-Portable-x64\rust-explorer.exe" />
           <File Id="WinRustCustomExe" Source="..\dist\Installer\WinRust-Custom.exe" />
         </Component>
@@ -34,6 +35,7 @@
           <Shortcut Id="ScCleaner" Name="YuukaaCleaner" Description="Cleaner, Optimizer, App Sleeper &amp; Game Booster" Target="[INSTALLFOLDER]YuukaaCleaner.exe" WorkingDirectory="INSTALLFOLDER" Icon="YuukaaIcon.ico" />
           <Shortcut Id="ScSnip" Name="YuukaaSnip" Description="Snipping Tool with Print &amp; PNG Save" Target="[INSTALLFOLDER]YuukaaSnip.exe" WorkingDirectory="INSTALLFOLDER" Icon="YuukaaIcon.ico" />
           <Shortcut Id="ScDiskHealth" Name="YuukaaDiskHealth" Description="NVMe, SATA SSD &amp; HDD SMART Health" Target="[INSTALLFOLDER]YuukaaDiskHealth.exe" WorkingDirectory="INSTALLFOLDER" Icon="YuukaaIcon.ico" />
+          <Shortcut Id="ScGuard" Name="YuukaaGuard" Description="Lightweight Rust Security Scanner, DB &amp; Live Shield" Target="[INSTALLFOLDER]YuukaaGuard.exe" WorkingDirectory="INSTALLFOLDER" Icon="YuukaaIcon.ico" />
           <Shortcut Id="ScExplorer" Name="Yuukaa Explorer" Description="Fast Tabbed File Manager" Target="[INSTALLFOLDER]rust-explorer.exe" WorkingDirectory="INSTALLFOLDER" Icon="YuukaaIcon.ico" />
           <RemoveFolder Id="CleanStartMenu" On="uninstall" />
           <RegistryValue Root="HKCU" Key="Software\YuukaaSuite" Name="installed" Type="integer" Value="1" KeyPath="yes" />

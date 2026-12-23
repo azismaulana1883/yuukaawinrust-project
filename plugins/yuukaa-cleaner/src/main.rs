@@ -7,6 +7,7 @@ mod cleaner;
 mod hud;
 mod optimizer;
 mod sleeper;
+mod vram;
 
 use std::{
     collections::HashMap,
@@ -34,6 +35,7 @@ use cleaner::{CleanCategory, CleanReport, SmartJunkItem, SmartProgress, format_b
 use hud::HudController;
 use optimizer::DriveOptEntry;
 use sleeper::{ProcessEntry, SleepState};
+use vram::{VramAdapterInfo, VramFocusSession, VramSnapshot};
 
 const WM_WORKER_DONE: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
@@ -47,6 +49,7 @@ const IDM_TRIM: usize = 2002;
 const IDM_BOOST: usize = 2003;
 const IDM_WAKE: usize = 2004;
 const IDM_HUD: usize = 2006;
+const IDM_VRAM: usize = 2007;
 const IDM_EXIT: usize = 2005;
 
 // Utilitarian dark slate palette (BGR for Win32 COLORREF: 0x00BBGGRR).
@@ -69,6 +72,7 @@ enum Tab {
     Optimize,
     Sleeper,
     Booster,
+    VramFocus,
     About,
 }
 
@@ -84,6 +88,7 @@ enum ActionId {
     TabOptimize,
     TabSleeper,
     TabBooster,
+    TabVramFocus,
     TabAbout,
     AnalyzeCats,
     CleanCats,
@@ -103,6 +108,12 @@ enum ActionId {
     ToggleBoost,
     ToggleHud,
     TrimRam,
+    RefreshVram,
+    ToggleVramFocus,
+    ReclaimVramNow,
+    ToggleVramAutoSwitch,
+    ToggleVramAutoMin,
+    ToggleVramPauseWall,
     RestoreDefaults,
 }
 
@@ -123,6 +134,10 @@ enum WorkerMsg {
     DeepSysOptimized(String),
     BoostEnabled(BoostSession, HashMap<u32, SleepState>),
     BoostDisabled(BoostSession, HashMap<u32, SleepState>),
+    VramSampled(VramSnapshot),
+    VramFocusEnabled(VramFocusSession, HashMap<u32, SleepState>, VramSnapshot),
+    VramFocusDisabled(VramFocusSession, HashMap<u32, SleepState>, VramSnapshot),
+    VramReclaimed(usize, usize, u64, VramSnapshot),
 }
 
 struct AppState {
@@ -143,6 +158,11 @@ struct AppState {
     selected_game_pid: Option<u32>,
     boost: BoostSession,
     hud: HudController,
+    vram_adapter: VramAdapterInfo,
+    vram_snap: VramSnapshot,
+    vram_focus: VramFocusSession,
+    vram_cached_by_pid: HashMap<u32, u64>,
+    vram_sampling: bool,
     ram: RamStatus,
     scroll_y: i32,
     busy: bool,
@@ -161,6 +181,16 @@ impl AppState {
         let procs = sleeper::list_processes(&tracked);
         let drives = optimizer::list_drives();
         let scan_drive = drives.first().map(|d| d.letter).unwrap_or('C');
+        let elevated = vram::is_elevated();
+        if elevated {
+            vram::enable_admin_privileges();
+        }
+        let vram_adapter = vram::detect_primary_gpu();
+        let vram_snap = VramSnapshot {
+            adapter: vram_adapter.clone(),
+            elevated,
+            ..Default::default()
+        };
         Self {
             hwnd,
             dpi: 96,
@@ -179,6 +209,11 @@ impl AppState {
             selected_game_pid: None,
             boost: BoostSession::default(),
             hud: HudController::default(),
+            vram_adapter,
+            vram_snap,
+            vram_focus: VramFocusSession::default(),
+            vram_cached_by_pid: HashMap::new(),
+            vram_sampling: false,
             ram: booster::ram_status(),
             scroll_y: 0,
             busy: false,
@@ -216,6 +251,11 @@ impl AppState {
                 self.scroll_y = 0;
                 self.procs = sleeper::list_processes(&self.tracked_sleep);
                 self.ram = booster::ram_status();
+            }
+            ActionId::TabVramFocus => {
+                self.tab = Tab::VramFocus;
+                self.scroll_y = 0;
+                self.refresh_vram_async();
             }
             ActionId::TabAbout => {
                 self.tab = Tab::About;
@@ -388,8 +428,71 @@ impl AppState {
                     };
                 }
             }
+            ActionId::RefreshVram => {
+                self.refresh_vram_async();
+                self.status = "Refreshing live GPU & per-process VRAM stats...".into();
+            }
+            ActionId::ToggleVramFocus if !self.busy => {
+                self.busy = true;
+                let active = self.vram_focus.active;
+                let mut vf = self.vram_focus.clone();
+                let mut tracked = self.tracked_sleep.clone();
+                let adapter = self.vram_adapter.clone();
+                let tx = self.tx.clone();
+                let hwnd = self.hwnd as isize;
+                self.status = if active {
+                    "Disabling VRAM Focus and restoring GPU priorities...".into()
+                } else {
+                    "Activating dynamic VRAM Focus for your GPU...".into()
+                };
+                thread::spawn(move || {
+                    if active {
+                        vram::disable_vram_focus(&mut vf, &mut tracked);
+                        let snap = vram::collect_snapshot(&adapter, &vf, &tracked);
+                        let _ = tx.send(WorkerMsg::VramFocusDisabled(vf, tracked, snap));
+                    } else {
+                        vram::enable_vram_focus(&mut vf, &mut tracked);
+                        let snap = vram::collect_snapshot(&adapter, &vf, &tracked);
+                        let _ = tx.send(WorkerMsg::VramFocusEnabled(vf, tracked, snap));
+                    }
+                    unsafe { PostMessageW(hwnd as HWND, WM_WORKER_DONE, 0, 0) };
+                });
+            }
+            ActionId::ReclaimVramNow if !self.busy => {
+                self.busy = true;
+                self.status = "Reclaiming background GPU priority, occluded windows & standby memory...".into();
+                let adapter = self.vram_adapter.clone();
+                let excl = self.vram_focus.active_game_pid.or_else(|| self.vram_focus.pinned_game.as_ref().map(|g| g.0));
+                let vf = self.vram_focus.clone();
+                let mut tracked = self.tracked_sleep.clone();
+                let tx = self.tx.clone();
+                let hwnd = self.hwnd as isize;
+                thread::spawn(move || {
+                    let (n, min_c, ram_freed) = vram::reclaim_background_now(&adapter, excl, &mut tracked);
+                    let snap = vram::collect_snapshot(&adapter, &vf, &tracked);
+                    let _ = tx.send(WorkerMsg::VramReclaimed(n, min_c, ram_freed, snap));
+                    unsafe { PostMessageW(hwnd as HWND, WM_WORKER_DONE, 0, 0) };
+                });
+            }
+            ActionId::ToggleVramAutoSwitch => {
+                self.vram_focus.auto_switch_game = !self.vram_focus.auto_switch_game;
+                self.status = if self.vram_focus.auto_switch_game {
+                    "Game Switch: Auto-Follow ON — focus automatically transfers if you launch another game.".into()
+                } else {
+                    "Game Switch: Strict Target — priority stays locked to your selected game.".into()
+                };
+            }
+            ActionId::ToggleVramAutoMin => {
+                self.vram_focus.auto_minimize_bg = !self.vram_focus.auto_minimize_bg;
+                self.status = format!("Auto-Minimize heavy background windows on game focus: {}", if self.vram_focus.auto_minimize_bg { "ON" } else { "OFF" });
+            }
+            ActionId::ToggleVramPauseWall => {
+                self.vram_focus.pause_wallpaper = !self.vram_focus.pause_wallpaper;
+                self.status = format!("Auto-Pause Live Wallpaper during VRAM Focus: {}", if self.vram_focus.pause_wallpaper { "ON" } else { "OFF" });
+            }
             ActionId::RestoreDefaults => {
                 self.hud.stop();
+                vram::disable_vram_focus(&mut self.vram_focus, &mut self.tracked_sleep);
                 booster::disable_boost(&mut self.boost, &mut self.tracked_sleep);
                 let n = sleeper::wake_all(&mut self.tracked_sleep);
                 self.procs = sleeper::list_processes(&self.tracked_sleep);
@@ -425,6 +528,33 @@ impl AppState {
 
     fn selected_proc(&self) -> Option<&ProcessEntry> {
         self.selected_proc_idx.and_then(|i| self.procs.get(i))
+    }
+
+    fn refresh_vram_async(&mut self) {
+        if self.vram_sampling {
+            return;
+        }
+        self.vram_sampling = true;
+        let adapter = self.vram_adapter.clone();
+        let vf = self.vram_focus.clone();
+        let tracked = self.tracked_sleep.clone();
+        let tx = self.tx.clone();
+        let hwnd = self.hwnd as isize;
+        thread::spawn(move || {
+            let snap = vram::collect_snapshot(&adapter, &vf, &tracked);
+            let _ = tx.send(WorkerMsg::VramSampled(snap));
+            unsafe { PostMessageW(hwnd as HWND, WM_WORKER_DONE, 0, 0) };
+        });
+    }
+
+    fn apply_vram_snapshot(&mut self, snap: VramSnapshot) {
+        self.vram_cached_by_pid.clear();
+        for p in &snap.procs {
+            if p.dedicated_bytes > 0 {
+                self.vram_cached_by_pid.insert(p.pid, p.dedicated_bytes);
+            }
+        }
+        self.vram_snap = snap;
     }
 
     fn poll_worker(&mut self) {
@@ -496,6 +626,33 @@ impl AppState {
                     self.ram = booster::ram_status();
                     self.procs = sleeper::list_processes(&self.tracked_sleep);
                     self.status = "Game Boost OFF — power plan and background apps restored.".into();
+                }
+                WorkerMsg::VramSampled(snap) => {
+                    self.vram_sampling = false;
+                    self.apply_vram_snapshot(snap);
+                }
+                WorkerMsg::VramFocusEnabled(vf, tracked, snap) => {
+                    self.busy = false;
+                    self.vram_sampling = false;
+                    self.status = vf.status_note.clone();
+                    self.vram_focus = vf;
+                    self.tracked_sleep = tracked;
+                    self.apply_vram_snapshot(snap);
+                }
+                WorkerMsg::VramFocusDisabled(vf, tracked, snap) => {
+                    self.busy = false;
+                    self.vram_sampling = false;
+                    self.status = vf.status_note.clone();
+                    self.vram_focus = vf;
+                    self.tracked_sleep = tracked;
+                    self.apply_vram_snapshot(snap);
+                }
+                WorkerMsg::VramReclaimed(n, min_cnt, ram_freed, snap) => {
+                    self.busy = false;
+                    self.vram_sampling = false;
+                    self.ram = booster::ram_status();
+                    self.apply_vram_snapshot(snap);
+                    self.status = format!("Reclaimed {n} background GPU apps ({min_cnt} minimized) & {} standby RAM.", format_bytes(ram_freed));
                 }
             }
         }
@@ -587,6 +744,7 @@ fn paint(state: &mut AppState, hdc: HDC, rc: RECT) {
         ("Optimize & Defrag", Tab::Optimize, ActionId::TabOptimize),
         ("App Sleeper", Tab::Sleeper, ActionId::TabSleeper),
         ("Game Boost", Tab::Booster, ActionId::TabBooster),
+        ("VRAM Focus", Tab::VramFocus, ActionId::TabVramFocus),
         ("About", Tab::About, ActionId::TabAbout),
     ];
     for (i, (name, tab, act)) in tabs.iter().enumerate() {
@@ -617,15 +775,25 @@ fn paint(state: &mut AppState, hdc: HDC, rc: RECT) {
     let top_rc = RECT { left: rail_w, top: 0, right: w, bottom: top_h };
     fill_rect(hdc, top_rc, C_SURFACE);
     stroke_rect(hdc, RECT { left: rail_w, top: top_h - 1, right: w, bottom: top_h }, C_BORDER);
+    let vram_strip = if state.vram_snap.adapter.dedicated_total_bytes > 0 {
+        format!(
+            "   |   VRAM: {} / {}",
+            format_bytes(state.vram_snap.dedicated_used_bytes),
+            format_bytes(state.vram_snap.adapter.dedicated_total_bytes)
+        )
+    } else {
+        String::new()
+    };
     let ram_txt = format!(
-        "RAM: {} / {} ({}%)   |   Boost: {}",
+        "RAM: {} / {} ({}%)   |   Boost: {}{vram_strip}{}",
         format_bytes(state.ram.used_bytes()),
         format_bytes(state.ram.total_bytes),
         state.ram.load_pct,
-        if state.boost.active { "ACTIVE" } else { "OFF" }
+        if state.boost.active { "ACTIVE" } else { "OFF" },
+        if state.vram_focus.active { "   |   VRAM Focus: ON" } else { "" }
     );
     unsafe { SelectObject(hdc, f_mono) };
-    draw_text(hdc, &ram_txt, RECT { left: rail_w + state.s(16), top: 0, right: w - state.s(16), bottom: top_h }, if state.boost.active { C_GREEN } else { C_TEXT }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text(hdc, &ram_txt, RECT { left: rail_w + state.s(16), top: 0, right: w - state.s(16), bottom: top_h }, if state.boost.active || state.vram_focus.active { C_GREEN } else { C_TEXT }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     // Main Content Area
     let body = RECT { left: rail_w + state.s(16), top: top_h + state.s(14), right: w - state.s(16), bottom: h - bot_h - state.s(10) };
@@ -634,6 +802,7 @@ fn paint(state: &mut AppState, hdc: HDC, rc: RECT) {
         Tab::Optimize => paint_optimize(state, hdc, body, f_ui, f_bold, f_mono, f_small),
         Tab::Sleeper => paint_sleeper(state, hdc, body, f_ui, f_bold, f_mono, f_small),
         Tab::Booster => paint_booster(state, hdc, body, f_ui, f_bold, f_mono, f_small),
+        Tab::VramFocus => paint_vram_focus(state, hdc, body, f_ui, f_bold, f_mono, f_small),
         Tab::About => paint_about(state, hdc, body, f_ui, f_bold, f_title),
     }
 
@@ -867,6 +1036,126 @@ fn paint_booster(state: &mut AppState, hdc: HDC, b: RECT, f_ui: HFONT, f_bold: H
     }
 }
 
+fn paint_vram_focus(state: &mut AppState, hdc: HDC, b: RECT, f_ui: HFONT, f_bold: HFONT, f_mono: HFONT, f_small: HFONT) {
+    let box_rc = RECT { left: b.left, top: b.top, right: b.right, bottom: b.top + state.s(146) };
+    fill_rect(hdc, box_rc, C_SURFACE);
+    stroke_rect(hdc, box_rc, C_BORDER);
+
+    let ad = &state.vram_snap.adapter;
+    let total_vram = ad.dedicated_total_bytes.max(1);
+    let used_vram = state.vram_snap.dedicated_used_bytes;
+    let vram_pct = ((used_vram.saturating_mul(100)) / total_vram).min(100) as i32;
+    let gpu_title = if ad.name.is_empty() { "No Discrete GPU Detected".into() } else { format!("{} — {} ({})", ad.vendor_label(), ad.name, format_bytes(ad.dedicated_total_bytes)) };
+    let priv_tag = if state.vram_snap.elevated { "Admin Active" } else { "Standard User (Run as Admin for full control)" };
+
+    unsafe { SelectObject(hdc, f_bold) };
+    let hdr = if state.vram_focus.active {
+        let tgt = if state.vram_focus.active_game_name.is_empty() { "Auto-Follow" } else { &state.vram_focus.active_game_name };
+        format!("VRAM FOCUS: ACTIVE ({tgt})  |  {gpu_title}")
+    } else {
+        format!("VRAM FOCUS: STANDBY  |  {gpu_title}")
+    };
+    draw_text(hdc, &hdr, RECT { left: box_rc.left + state.s(14), top: box_rc.top + state.s(10), right: box_rc.right - state.s(14), bottom: box_rc.top + state.s(30) }, if state.vram_focus.active { C_GREEN } else { C_TEXT }, DT_LEFT | DT_SINGLELINE);
+
+    // VRAM Usage Bar
+    let bar_bg = RECT { left: box_rc.left + state.s(14), top: box_rc.top + state.s(34), right: box_rc.right - state.s(14), bottom: box_rc.top + state.s(48) };
+    fill_rect(hdc, bar_bg, C_BG);
+    stroke_rect(hdc, bar_bg, C_BORDER);
+    let fill_w = ((bar_bg.right - bar_bg.left) * vram_pct) / 100;
+    fill_rect(hdc, RECT { left: bar_bg.left + 1, top: bar_bg.top + 1, right: (bar_bg.left + fill_w).max(bar_bg.left + 2), bottom: bar_bg.bottom - 1 }, if vram_pct > 82 { C_RED } else { C_ACCENT });
+
+    unsafe { SelectObject(hdc, f_small) };
+    let mem_line = format!(
+        "Dedicated VRAM: {} / {} ({vram_pct}%)   |   Shared GPU Mem: {}   |   {priv_tag}",
+        format_bytes(used_vram),
+        format_bytes(ad.dedicated_total_bytes),
+        format_bytes(state.vram_snap.shared_used_bytes)
+    );
+    draw_text(hdc, &mem_line, RECT { left: box_rc.left + state.s(14), top: box_rc.top + state.s(52), right: box_rc.right - state.s(14), bottom: box_rc.top + state.s(68) }, C_MUTED, DT_LEFT | DT_SINGLELINE);
+
+    let bh = state.s(28);
+    let by1 = box_rc.top + state.s(74);
+    draw_button(state, hdc, RECT { left: box_rc.left + state.s(14), top: by1, right: box_rc.left + state.s(176), bottom: by1 + bh }, if state.vram_focus.active { "Disable VRAM Focus" } else { "Enable VRAM Focus" }, ActionId::ToggleVramFocus, true, f_bold);
+    draw_button(state, hdc, RECT { left: box_rc.left + state.s(184), top: by1, right: box_rc.left + state.s(348), bottom: by1 + bh }, "Reclaim BG VRAM Now", ActionId::ReclaimVramNow, false, f_ui);
+    draw_button(state, hdc, RECT { left: box_rc.left + state.s(356), top: by1, right: box_rc.left + state.s(426), bottom: by1 + bh }, "Refresh", ActionId::RefreshVram, false, f_ui);
+    let sw_lbl = if state.vram_focus.auto_switch_game { "Switch: Auto-Follow ON" } else { "Switch: Strict Pin" };
+    draw_button(state, hdc, RECT { left: box_rc.left + state.s(434), top: by1, right: box_rc.right - state.s(14), bottom: by1 + bh }, sw_lbl, ActionId::ToggleVramAutoSwitch, state.vram_focus.auto_switch_game, f_small);
+
+    let by2 = box_rc.top + state.s(108);
+    let min_lbl = if state.vram_focus.auto_minimize_bg { "Auto-Minimize BG: ON" } else { "Auto-Minimize BG: OFF" };
+    draw_button(state, hdc, RECT { left: box_rc.left + state.s(14), top: by2, right: box_rc.left + state.s(186), bottom: by2 + bh }, min_lbl, ActionId::ToggleVramAutoMin, state.vram_focus.auto_minimize_bg, f_small);
+    let wall_lbl = if state.vram_focus.pause_wallpaper { "Pause Wallpaper: ON" } else { "Pause Wallpaper: OFF" };
+    draw_button(state, hdc, RECT { left: box_rc.left + state.s(194), top: by2, right: box_rc.left + state.s(360), bottom: by2 + bh }, wall_lbl, ActionId::ToggleVramPauseWall, state.vram_focus.pause_wallpaper, f_small);
+
+    let pin_txt = match &state.vram_focus.pinned_game {
+        Some((pid, name)) => format!("Pinned: {name} (PID {pid}) — click row again to unpin"),
+        None => "Pinned: None (Auto-Detect active game — click any row below to pin)".into(),
+    };
+    draw_text(hdc, &pin_txt, RECT { left: box_rc.left + state.s(370), top: by2, right: box_rc.right - state.s(12), bottom: by2 + bh }, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    // Table Header
+    let hdr_y = box_rc.bottom + state.s(8);
+    unsafe { SelectObject(hdc, f_small) };
+    draw_text(hdc, "Process (sorted by Dedicated VRAM)", RECT { left: b.left + state.s(10), top: hdr_y, right: b.right - state.s(340), bottom: hdr_y + state.s(18) }, C_MUTED, DT_LEFT | DT_SINGLELINE);
+    draw_text(hdc, "Role", RECT { left: b.right - state.s(335), top: hdr_y, right: b.right - state.s(250), bottom: hdr_y + state.s(18) }, C_MUTED, DT_LEFT | DT_SINGLELINE);
+    draw_text(hdc, "PID", RECT { left: b.right - state.s(245), top: hdr_y, right: b.right - state.s(185), bottom: hdr_y + state.s(18) }, C_MUTED, DT_RIGHT | DT_SINGLELINE);
+    draw_text(hdc, "VRAM", RECT { left: b.right - state.s(180), top: hdr_y, right: b.right - state.s(110), bottom: hdr_y + state.s(18) }, C_MUTED, DT_RIGHT | DT_SINGLELINE);
+    draw_text(hdc, "Shared", RECT { left: b.right - state.s(105), top: hdr_y, right: b.right - state.s(58), bottom: hdr_y + state.s(18) }, C_MUTED, DT_RIGHT | DT_SINGLELINE);
+    draw_text(hdc, "GPU", RECT { left: b.right - state.s(55), top: hdr_y, right: b.right - state.s(12), bottom: hdr_y + state.s(18) }, C_MUTED, DT_RIGHT | DT_SINGLELINE);
+
+    let tbl = RECT { left: b.left, top: hdr_y + state.s(20), right: b.right, bottom: b.bottom };
+    fill_rect(hdc, tbl, C_SURFACE);
+    stroke_rect(hdc, tbl, C_BORDER);
+
+    let row_h = state.s(25);
+    let max_rows = ((tbl.bottom - tbl.top - 8) / row_h).max(1) as usize;
+    let total = state.vram_snap.procs.len();
+    let start = (state.scroll_y.max(0) as usize).min(total.saturating_sub(1));
+    for (vis_idx, p) in state.vram_snap.procs.iter().skip(start).take(max_rows).enumerate() {
+        let abs_idx = start + vis_idx;
+        let ry = tbl.top + 4 + vis_idx as i32 * row_h;
+        let rr = RECT { left: tbl.left + 1, top: ry, right: tbl.right - state.s(10), bottom: ry + row_h };
+        let pinned = state.vram_focus.pinned_game.as_ref().is_some_and(|(id, _)| *id == p.pid);
+        let auto_act = state.vram_focus.active_game_pid == Some(p.pid);
+        if pinned || auto_act {
+            fill_rect(hdc, rr, C_SEL);
+        } else if vis_idx % 2 == 1 {
+            fill_rect(hdc, rr, C_ROW_ALT);
+        }
+
+        let name_col = match p.role {
+            vram::ProcGpuRole::Protected => C_MUTED,
+            vram::ProcGpuRole::TargetGame | vram::ProcGpuRole::AutoGame => C_GREEN,
+            _ => C_TEXT,
+        };
+        unsafe { SelectObject(hdc, f_ui) };
+        draw_text(hdc, &p.name, RECT { left: rr.left + state.s(10), top: ry, right: rr.right - state.s(330), bottom: ry + row_h }, name_col, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        unsafe { SelectObject(hdc, f_small) };
+        let role_col = match p.role {
+            vram::ProcGpuRole::TargetGame | vram::ProcGpuRole::AutoGame => C_GREEN,
+            vram::ProcGpuRole::Browser | vram::ProcGpuRole::HeavyBackground => C_AMBER,
+            _ => C_MUTED,
+        };
+        draw_text(hdc, p.role.label(), RECT { left: rr.right - state.s(325), top: ry, right: rr.right - state.s(240), bottom: ry + row_h }, role_col, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        unsafe { SelectObject(hdc, f_mono) };
+        draw_text(hdc, &format!("{}", p.pid), RECT { left: rr.right - state.s(235), top: ry, right: rr.right - state.s(175), bottom: ry + row_h }, C_MUTED, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        let ded_txt = if p.dedicated_bytes > 0 { format_bytes(p.dedicated_bytes) } else { "-".into() };
+        draw_text(hdc, &ded_txt, RECT { left: rr.right - state.s(170), top: ry, right: rr.right - state.s(100), bottom: ry + row_h }, if p.dedicated_bytes >= 100 * 1024 * 1024 { C_AMBER } else { C_TEXT }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        let shd_txt = if p.shared_bytes > 0 { format_bytes(p.shared_bytes) } else { "-".into() };
+        draw_text(hdc, &shd_txt, RECT { left: rr.right - state.s(95), top: ry, right: rr.right - state.s(48), bottom: ry + row_h }, C_MUTED, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        let gp_col = match p.gpu_prio {
+            Some(4 | 5) => C_GREEN,
+            Some(0 | 1) => C_AMBER,
+            _ => C_MUTED,
+        };
+        draw_text(hdc, vram::gpu_prio_label(p.gpu_prio), RECT { left: rr.right - state.s(46), top: ry, right: rr.right - state.s(4), bottom: ry + row_h }, gp_col, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        state.row_rects.push((rr, abs_idx));
+    }
+    draw_scrollbar(hdc, tbl, total, max_rows, start, state.s(6));
+}
+
 fn draw_scrollbar(hdc: HDC, tbl: RECT, total: usize, visible: usize, start: usize, width: i32) {
     if total <= visible || total == 0 {
         return;
@@ -921,7 +1210,7 @@ fn paint_about(state: &mut AppState, hdc: HDC, b: RECT, f_ui: HFONT, f_bold: HFO
     stroke_rect(hdc, card, C_BORDER);
 
     unsafe { SelectObject(hdc, f_title) };
-    draw_text(hdc, "YuukaaCleaner v0.2.4 (x64 Native Win32 Rust)", RECT { left: card.left + state.s(18), top: card.top + state.s(18), right: card.right - state.s(18), bottom: card.top + state.s(44) }, C_TEXT, DT_LEFT | DT_SINGLELINE);
+    draw_text(hdc, "YuukaaCleaner v0.2.5 (x64 Native Win32 Rust)", RECT { left: card.left + state.s(18), top: card.top + state.s(18), right: card.right - state.s(18), bottom: card.top + state.s(44) }, C_TEXT, DT_LEFT | DT_SINGLELINE);
 
     unsafe { SelectObject(hdc, f_bold) };
     draw_text(hdc, "Created by Azis Maulana (Yuukaa Developer)", RECT { left: card.left + state.s(18), top: card.top + state.s(48), right: card.right - state.s(18), bottom: card.top + state.s(70) }, C_ACCENT, DT_LEFT | DT_SINGLELINE);
@@ -929,8 +1218,8 @@ fn paint_about(state: &mut AppState, hdc: HDC, b: RECT, f_ui: HFONT, f_bold: HFO
     unsafe { SelectObject(hdc, f_ui) };
     draw_text(
         hdc,
-        "Built with pure Rust + Win32 API (no Electron, no WebView, no telemetry).\n\n- Analyze & Clean: temp, browser cache, NVIDIA & Windows Update old installers + disk analyzer\n- Optimize & Defrag: smart TRIM for SSD/NVMe, Defrag for HDD, DNS flush & DISM WinSxS cleanup\n- App Sleeper: Windows Eco Mode & protected process suspend/resume\n- Game Boost + HUD: High Performance power plan, Alt+Tab wake, top-right FPS/CPU/RAM/GPU HUD & RTSS support",
-        RECT { left: card.left + state.s(18), top: card.top + state.s(78), right: card.right - state.s(18), bottom: card.top + state.s(222) },
+        "Built with pure Rust + Win32 API (no Electron, no WebView, no telemetry).\n\n- Analyze & Clean: temp, browser cache, NVIDIA & Windows Update old installers + disk analyzer\n- Optimize & Defrag: smart TRIM for SSD/NVMe, Defrag for HDD, DNS flush & DISM WinSxS cleanup\n- App Sleeper: Windows Eco Mode & protected process suspend/resume\n- Game Boost + HUD: High Performance power plan, Alt+Tab wake, top-right FPS/CPU/RAM/GPU HUD & RTSS support\n- VRAM Focus: Universal NVIDIA/AMD/Intel VRAM monitor, GPU priority focus, auto game switch & Alt+Tab browser wake",
+        RECT { left: card.left + state.s(18), top: card.top + state.s(78), right: card.right - state.s(18), bottom: card.top + state.s(228) },
         C_MUTED,
         DT_LEFT | DT_WORDBREAK,
     );
@@ -978,6 +1267,8 @@ fn show_tray_menu(state: &AppState, hwnd: HWND) {
         AppendMenuW(menu, MF_STRING, IDM_BOOST, wide(boost_lbl).as_ptr());
         let hud_lbl = if state.hud.active { "Hide Game HUD Overlay" } else { "Show Game HUD Overlay" };
         AppendMenuW(menu, MF_STRING, IDM_HUD, wide(hud_lbl).as_ptr());
+        let vram_lbl = if state.vram_focus.active { "Disable VRAM Focus" } else { "Enable VRAM Focus" };
+        AppendMenuW(menu, MF_STRING, IDM_VRAM, wide(vram_lbl).as_ptr());
         AppendMenuW(menu, MF_STRING, IDM_WAKE, wide("Wake All Sleeping Apps").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, IDM_EXIT, wide("Exit YuukaaCleaner").as_ptr());
@@ -999,6 +1290,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     match msg {
         WM_ERASEBKGND => 1,
         WM_TIMER if wp == TIMER_RAM => {
+            if state.tab == Tab::VramFocus || state.vram_focus.active {
+                state.refresh_vram_async();
+            }
             if unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 } {
                 state.ram = booster::ram_status();
                 unsafe { InvalidateRect(hwnd, null(), 0) };
@@ -1013,14 +1307,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_TIMER if wp == TIMER_BOOST => {
-            if !state.busy
-                && state.boost.active
-                && booster::sync_boost_foreground(&mut state.boost, &mut state.tracked_sleep)
-                && unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
-            {
+            let mut redraw = false;
+            if !state.busy && state.boost.active && booster::sync_boost_foreground(&mut state.boost, &mut state.tracked_sleep) {
                 if state.tab == Tab::Sleeper {
                     state.procs = sleeper::list_processes(&state.tracked_sleep);
                 }
+                redraw = true;
+            }
+            if !state.busy && state.vram_focus.active && vram::sync_vram_focus(&mut state.vram_focus, &mut state.tracked_sleep, &state.vram_cached_by_pid, vram::now_ms()) {
+                state.status = state.vram_focus.status_note.clone();
+                redraw = true;
+            }
+            if redraw && unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 } {
                 unsafe { InvalidateRect(hwnd, null(), 0) };
             }
             0
@@ -1084,6 +1382,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             && !p.protected
                         {
                             state.selected_game_pid = Some(p.pid);
+                        }
+                    }
+                    Tab::VramFocus => {
+                        if let Some(p) = state.vram_snap.procs.get(idx)
+                            && p.role != vram::ProcGpuRole::Protected
+                        {
+                            let already = state.vram_focus.pinned_game.as_ref().is_some_and(|(id, _)| *id == p.pid);
+                            if already {
+                                state.vram_focus.pinned_game = None;
+                                state.status = "Cleared pinned game — Auto-Follow active game enabled.".into();
+                            } else {
+                                state.vram_focus.pinned_game = Some((p.pid, p.name.clone()));
+                                state.status = format!("Pinned VRAM target: {} (PID {}).", p.name, p.pid);
+                            }
                         }
                     }
                     _ => {}
@@ -1163,6 +1475,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 IDM_TRIM => state.trigger(ActionId::TrimRam),
                 IDM_BOOST => state.trigger(ActionId::ToggleBoost),
                 IDM_HUD => state.trigger(ActionId::ToggleHud),
+                IDM_VRAM => state.trigger(ActionId::ToggleVramFocus),
                 IDM_WAKE => state.trigger(ActionId::WakeAll),
                 IDM_EXIT => unsafe {
                     DestroyWindow(hwnd);
@@ -1173,6 +1486,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_DESTROY => {
             state.hud.stop();
+            vram::disable_vram_focus(&mut state.vram_focus, &mut state.tracked_sleep);
             remove_tray_icon(hwnd);
             booster::disable_boost(&mut state.boost, &mut state.tracked_sleep);
             sleeper::wake_all(&mut state.tracked_sleep);

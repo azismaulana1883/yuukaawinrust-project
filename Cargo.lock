@@ -3986,11 +3986,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "yuukaa-guard"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "sha2",
+ "windows-sys 0.61.2",
+ "winrust-common",
+ "winrust-picker",
+]
+
+[[package]]
 name = "yuukaa-snip"
 version = "0.1.0"
 dependencies = [
  "embed-resource",
  "image",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "yuukaa-toolbox"
+version = "0.1.1"
+dependencies = [
+ "embed-resource",
  "windows-sys 0.61.2",
 ]
 
