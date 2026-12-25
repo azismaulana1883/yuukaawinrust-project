@@ -444,6 +444,18 @@ unsafe fn open(h: HWND, reveal: bool) {
     }
 }
 
+/// Working directory when launching a file or executable (`None` for `.lnk` shortcuts so they keep their own "Start in").
+fn working_dir_for_open(p: &str) -> Option<String> {
+    let trimmed = p.trim();
+    if trimmed.is_empty() || trimmed.to_ascii_lowercase().ends_with(".lnk") {
+        return None;
+    }
+    std::path::Path::new(trimmed)
+        .parent()
+        .map(|d| d.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+}
+
 /// Opens a search result. Without Explorer as the shell its folder verb hung for 30 s and ended in "class not registered"
 /// (#255): folders go to rust-explorer, the rest off the UI thread.
 fn open_path(p: String) {
@@ -456,10 +468,12 @@ fn open_path(p: String) {
         }
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         let file = wide(&p);
+        let dir_w = working_dir_for_open(&p).map(|d| wide(&d));
         let mut ei: SHELLEXECUTEINFOW = zeroed();
         ei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
         ei.fMask = SEE_MASK_NOASYNC; // this thread ends right after
         ei.lpFile = file.as_ptr();
+        ei.lpDirectory = dir_w.as_ref().map_or(null(), |d| d.as_ptr());
         ei.nShow = SW_SHOWNORMAL;
         ShellExecuteExW(&mut ei);
     });
@@ -499,7 +513,8 @@ unsafe fn start_cmd(file: String, args: String, admin: bool) -> bool {
             return target.launch(&rx, false);
         }
     }
-    let (verb, file_w, args_w, dir_w) = (wide(if admin { "runas" } else { "open" }), wide(&file), wide(&args), wide(&std::env::var("USERPROFILE").unwrap_or_default()));
+    let work_dir = working_dir_for_open(&file).unwrap_or_else(|| std::env::var("USERPROFILE").unwrap_or_default());
+    let (verb, file_w, args_w, dir_w) = (wide(if admin { "runas" } else { "open" }), wide(&file), wide(&args), wide(&work_dir));
     let mut ei: SHELLEXECUTEINFOW = zeroed();
     ei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
     ei.fMask = SEE_MASK_FLAG_NO_UI;
@@ -1295,7 +1310,8 @@ unsafe fn run_menu(h: HWND, i: usize) {
             if quick::split(&p).is_none() {
                 recent::remember(&p);
             }
-            ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&p).as_ptr(), null(), null(), SW_SHOWNORMAL);
+            let dir_w = working_dir_for_open(&p).map(|d| wide(&d));
+            ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&p).as_ptr(), null(), dir_w.as_ref().map_or(null(), |d| d.as_ptr()), SW_SHOWNORMAL);
         }
         2 => open(h, true),
         3 => set_clip(&format!("\"{p}\"")), // quoted, as Explorer writes it (#847)
@@ -2319,5 +2335,12 @@ mod tests {
         assert_eq!(size_text(512), "512 B");
         assert_eq!(size_text(1536), "1.5 KB");
         assert_eq!(size_text(5 * 1_048_576), "5.0 MB");
+    }
+
+    #[test]
+    fn working_dir_uses_executable_parent_and_keeps_lnk_default() {
+        assert_eq!(working_dir_for_open(r"D:\Megaxus\AyoDance\Patcher.exe").as_deref(), Some(r"D:\Megaxus\AyoDance"));
+        assert_eq!(working_dir_for_open(r"C:\Users\Azis\Desktop\AyoDance.lnk"), None);
+        assert_eq!(working_dir_for_open("cmd.exe"), None);
     }
 }

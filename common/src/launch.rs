@@ -58,6 +58,17 @@ fn cpl_target(target: &str) -> String {
     }
 }
 
+/// Parent folder when `target` is an explicit path (so game launchers find sibling files), else `%USERPROFILE%`.
+fn working_dir_for_target(target: &str) -> String {
+    let trimmed = target.trim().trim_matches('"');
+    if !trimmed.is_empty() && !trimmed.to_ascii_lowercase().ends_with(".lnk") {
+        if let Some(dir) = Path::new(trimmed).parent().map(|d| d.to_string_lossy().into_owned()).filter(|s| !s.is_empty()) {
+            return dir;
+        }
+    }
+    std::env::var("USERPROFILE").unwrap_or_default()
+}
+
 /// Starts a program with the desktop user's normal token, without a UAC prompt: true when something was started.
 /// `runas` starts executables only (it cannot pass them arguments), so the console and control-panel files go through the
 /// shell's own association, which is also where their elevation comes from.
@@ -72,37 +83,39 @@ pub fn program(target: &str) -> bool {
     if ext_of(target) == "cpl" {
         // keep the applet path as the argument: `control.exe "C:\\Windows\\System32\\appwiz.cpl"` works for a full path too
         let cpl = cpl_target(target);
-        if elevated() && as_session_user(&format!("\"control.exe\" \"{cpl}\"")) {
+        if elevated() && as_session_user(&format!("\"control.exe\" \"{cpl}\""), Some(&working_dir_for_target(&cpl))) {
             return true;
         }
-        if shell_execute_args("control.exe", &cpl) {
+        if shell_execute_args("control.exe", &cpl, None) {
             return true;
         }
     }
+    let work_dir = working_dir_for_target(target);
     if matches!(ext_of(target).as_str(), "exe" | "com" | "scr") {
-        if elevated() && as_session_user(&format!("\"{target}\"")) {
+        if elevated() && as_session_user(&format!("\"{target}\""), Some(&work_dir)) {
             return true;
         }
-        if Command::new("runas").args(["/trustlevel:0x20000", target]).creation_flags(NO_WINDOW).spawn().is_ok() {
+        if Command::new("runas").args(["/trustlevel:0x20000", target]).current_dir(&work_dir).creation_flags(NO_WINDOW).spawn().is_ok() {
             return true;
         }
     }
-    shell_execute(target)
+    shell_execute_args(target, "", Some(&work_dir))
 }
 
 /// Starts an executable with arguments using the desktop user's normal token.
 pub fn executable_args(exe: &Path, args: &[&str]) -> bool {
     use std::{os::windows::process::CommandExt, process::Stdio};
+    let work_dir = working_dir_for_target(&exe.to_string_lossy());
     if elevated() {
         let mut cmdline = quoted_arg(&exe.to_string_lossy());
         for arg in args {
             cmdline.push(' ');
             cmdline.push_str(&quoted_arg(arg));
         }
-        return as_session_user(&cmdline)
-            || Command::new("runas").args(["/trustlevel:0x20000", &cmdline]).creation_flags(NO_WINDOW).spawn().is_ok();
+        return as_session_user(&cmdline, Some(&work_dir))
+            || Command::new("runas").args(["/trustlevel:0x20000", &cmdline]).current_dir(&work_dir).creation_flags(NO_WINDOW).spawn().is_ok();
     }
-    Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
+    Command::new(exe).args(args).current_dir(&work_dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
 }
 
 /// Windows doubles backslashes before a literal quote or the closing quote of an argument.
@@ -132,7 +145,7 @@ fn elevated() -> bool {
 /// Starts `cmdline` with the token of the session's own shell host (sihost.exe, always there and never elevated; Explorer
 /// when it is missing): the token a program started from the desktop gets. Needs an elevated caller (CreateProcessWithTokenW
 /// wants SeImpersonatePrivilege). False when nothing was started.
-fn as_session_user(cmdline: &str) -> bool {
+fn as_session_user(cmdline: &str, work_dir: Option<&str>) -> bool {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE},
         Security::{DuplicateTokenEx, SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary},
@@ -174,7 +187,7 @@ fn as_session_user(cmdline: &str) -> bool {
         }
         CloseHandle(snap);
         donors.sort();
-        let dir = std::env::var("USERPROFILE").map(|d| wide(&d)).unwrap_or_else(|_| vec![0]);
+        let dir = work_dir.filter(|s| !s.is_empty()).map(wide).unwrap_or_else(|| std::env::var("USERPROFILE").map(|d| wide(&d)).unwrap_or_else(|_| vec![0]));
         for (_, pid) in donors {
             let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if p.is_null() {
@@ -207,23 +220,19 @@ fn as_session_user(cmdline: &str) -> bool {
     }
 }
 
-/// The shell's own "open" association: the last resort, and the normal way for `.msc` / `.bat`.
-fn shell_execute(target: &str) -> bool {
-    shell_execute_args(target, "")
-}
-
-/// `ShellExecuteW("open", file, args)`: true when the shell started it.
-fn shell_execute_args(file: &str, args: &str) -> bool {
+/// `ShellExecuteW("open", file, args, dir)`: true when the shell started it.
+fn shell_execute_args(file: &str, args: &str, work_dir: Option<&str>) -> bool {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{UI::Shell::ShellExecuteW, UI::WindowsAndMessaging::SW_SHOWNORMAL};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (verb, file_w, args_w) = (wide("open"), wide(file), wide(args));
-    unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file_w.as_ptr(), if args.is_empty() { null() } else { args_w.as_ptr() }, null(), SW_SHOWNORMAL) as isize > 32 }
+    let dir_w = work_dir.filter(|s| !s.is_empty()).map(wide);
+    unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file_w.as_ptr(), if args.is_empty() { null() } else { args_w.as_ptr() }, dir_w.as_ref().map_or(null(), |d| d.as_ptr()), SW_SHOWNORMAL) as isize > 32 }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{cpl_target, is_program};
+    use super::{cpl_target, is_program, working_dir_for_target};
 
     #[test]
     fn programs_are_told_from_shell_targets() {
@@ -234,6 +243,12 @@ mod tests {
         for p in ["shell:MyComputerFolder", "ms-settings:", "https://example.com", r"C:\Users", "app.lnk", "regedit"] {
             assert!(!is_program(p), "{p} is not a program");
         }
+    }
+
+    #[test]
+    fn working_dir_prefers_parent_folder_for_paths() {
+        assert_eq!(working_dir_for_target(r#""G:\Megaxus\Patcher.exe""#), r"G:\Megaxus");
+        assert_eq!(working_dir_for_target(r"C:\Games\AyoDance\Audition.exe"), r"C:\Games\AyoDance");
     }
 
     #[test]

@@ -675,10 +675,15 @@ pub fn close() {
     unsafe {
         repaint_bar(); // the search pill drops the typed text
         kill_ghost();
-        GHOST.set((h, now_ms(), FIN.get()));
         KillTimer(h, 1);
         KillTimer(h, 2);
-        SetTimer(h, 3, 15, None);
+        if crate::mac() || crate::static_ui() {
+            KillTimer(h, 3);
+            DestroyWindow(h);
+        } else {
+            GHOST.set((h, now_ms(), FIN.get()));
+            SetTimer(h, 3, 15, None);
+        }
     }
 }
 
@@ -700,6 +705,10 @@ fn opening_opacity(now: u64) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
+fn layered_flyout_start(static_ui: bool, fy: i32, slide_off: i32) -> (u8, i32) {
+    if static_ui { (255, fy) } else { (0, fy + slide_off) }
+}
+
 /// One frame of a flyout fade: opening rises up from the bar while fading in, closing fades out while sinking back down.
 unsafe fn anim_step(hw: HWND) {
     let now = now_ms();
@@ -709,6 +718,9 @@ unsafe fn anim_step(hw: HWND) {
             kill_ghost();
         } else {
             if hw == FH.get() {
+                if !crate::mac() {
+                    SetLayeredWindowAttributes(hw, 0, 255, LWA_ALPHA);
+                }
                 let (x, y) = FIN.get();
                 SetWindowPos(hw, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
@@ -944,7 +956,9 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
         let fy = if vert() && k == Kind::Menu { (MENU_X.get() - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(8)).max(sc(8)) } else { pop_y(h) }; // above the bar (below it at the top of the screen)
         // the macOS style: glass, so not layered (DWM blurs only behind plain windows), and no fade: it is there at once
         let glass = crate::mac();
-        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if glass { 0 } else { WS_EX_LAYERED }, class.as_ptr(), null(), WS_POPUP, x, if glass { fy } else { fy + sc(14) }, w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        let is_static = crate::static_ui();
+        let (init_alpha, init_y) = layered_flyout_start(is_static, fy, sc(14));
+        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if glass { 0 } else { WS_EX_LAYERED }, class.as_ptr(), null(), WS_POPUP, x, if glass { fy } else { init_y }, w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
         if hw.is_null() { return; }
         if quiet {
             // nothing of it is on screen: the pointer and its wheel go to what is under it
@@ -953,7 +967,7 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
         if glass {
             crate::mac_glass(hw); // also tells Windows not to round the window: the glass has its own corners
         } else {
-            SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
+            SetLayeredWindowAttributes(hw, 0, init_alpha, LWA_ALPHA); // 255 immediately in Static UI, else anim_step fades it in
         }
         if k == Kind::Start {
             // accept file drops (an app dragged onto the panel is added to Start); the bar may be elevated, so lift UIPI for them
@@ -989,8 +1003,8 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
             enqueue_missing_icons();
             T0.set(now_ms()); // start the fade with the complete list
         }
-        if k == Kind::Start || glass {
-            // The fade changes only opacity and position. Draw Start before it begins.
+        if k == Kind::Start || glass || is_static {
+            // The fade changes only opacity and position. Draw Start (and any static flyout) before it opens.
             // Glass: a layered window gets no paint message for being shown, so every panel but Start stayed empty
             // until its once-a-second refresh came round: up to a second of nothing after the click.
             RedrawWindow(hw, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
@@ -1002,7 +1016,9 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
         if matches!(k, Kind::Quick | Kind::Wifi | Kind::Cal) {
             SetTimer(hw, 1, 1000, None);
         }
-        SetTimer(hw, 3, 15, None);
+        if !glass && !is_static {
+            SetTimer(hw, 3, 15, None);
+        }
     }
 }
 
@@ -2544,5 +2560,11 @@ mod tile_tests {
         assert_eq!(visible_order(reordered, none), vec![8, 3, 4, 5, 7]);
         assert_eq!(visible_order(reordered, TileCaps { wifi: true, bluetooth: false, airplane: true, hotspot: true }), vec![0, 2, 8, 3, 4, 5, 6, 7]);
         assert_eq!(tile_rows_for(9), 3);
+    }
+
+    #[test]
+    fn static_flyout_starts_visible_with_full_alpha() {
+        assert_eq!(layered_flyout_start(true, 500, 14), (255, 500));
+        assert_eq!(layered_flyout_start(false, 500, 14), (0, 514));
     }
 }
