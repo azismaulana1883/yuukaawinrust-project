@@ -372,6 +372,16 @@ pub(super) fn about_storage_rows() -> Vec<Row> {
     rows
 }
 
+pub(super) fn about_credit_rows() -> Vec<Row> {
+    vec![
+        Row::Header("WinRust Yuukaa".into()),
+        Row::Info(t!("Версия", "Version", ja: "バージョン", pt: "Versão", zh: "版本", es: "Versión", de: "Version", fr: "Version", tr: "Sürüm", tw: "版本", ko: "버전").into(), winrust_version()),
+        Row::Info(t!("Разработчик", "Developer", ja: "開発者", pt: "Desenvolvedor", zh: "开发者", es: "Desarrollador", de: "Entwickler", fr: "Développeur", tr: "Geliştirici", tw: "開發者", ko: "개발자").into(), "Azis Maulana (Yuukaa)".into()),
+        Row::Info(t!("Основа проекта", "Based on", ja: "ベース", pt: "Baseado em", zh: "基于", es: "Basado en", de: "Basierend auf", fr: "Basé sur", tr: "Temel aldığı", tw: "基於", ko: "기반").into(), "WinRust (Lemxy)".into()),
+        Row::Switch(t!("Автообновление", "Auto-update", ja: "自動更新", pt: "Atualização automática", zh: "自动更新", es: "Actualización automática", de: "Automatische Updates", fr: "Mise à jour automatique", tr: "Otomatik güncelleme", tw: "自動更新", ko: "자동 업데이트").into(), winrust_autoupdate_on, Op::WinRustAutoUpdate),
+    ]
+}
+
 pub(super) fn pages() -> Vec<Page> {
     let reg = |n| sys::string(HKEY_LOCAL_MACHINE, NT, n).unwrap_or_default();
     let build: u32 = reg("CurrentBuild").parse().unwrap_or(0);
@@ -432,10 +442,8 @@ pub(super) fn pages() -> Vec<Page> {
                     Row::Info(t!("Выпуск", "Edition", ja: "エディション", pt: "Edição", zh: "发行版", es: "Edición", fr: "Édition", tr: "Sürüm", tw: "發行版本").into(), os_name(&reg("ProductName"), build)),
                     Row::Info(t!("Версия", "Version", ja: "バージョン", pt: "Versão", zh: "版本", es: "Versión", tr: "Versiyon", tw: "版本").into(), reg("DisplayVersion")),
                     Row::Info(t!("Сборка", "Build", ja: "ビルド", pt: "Compilação", zh: "内部版本", es: "Compilación", fr: "Numéro de build", tr: "Derleme", tw: "組建").into(), reg("CurrentBuild")),
-                    head("WinRust"),
-                    Row::Info(t!("Версия", "Version", ja: "バージョン", pt: "Versão", zh: "版本", es: "Versión", tr: "Versiyon", tw: "版本").into(), winrust_version()),
-                    Row::Switch(t!("Автообновление", "Auto-update", ja: "自動更新", pt: "Atualização automática", zh: "自动更新").into(), winrust_autoupdate_on, Op::WinRustAutoUpdate),
                 ]);
+                rows.extend(about_credit_rows());
                 rows
             },
         },
@@ -524,5 +532,12 @@ mod tests {
     fn drive_used_reports_the_used_share() {
         assert_eq!(drive_used(200 << 30, 500 << 30), "300.0 GB из 500.0 GB занято");
         assert_eq!(drive_used(600 << 30, 500 << 30), "0.0 GB из 500.0 GB занято");
+    }
+
+    #[test]
+    fn about_credit_lists_developer_attribution() {
+        let rows = about_credit_rows();
+        assert!(rows.iter().any(|r| matches!(r, Row::Info(_, v) if v == "Azis Maulana (Yuukaa)")));
+        assert!(rows.iter().any(|r| matches!(r, Row::Info(_, v) if v == "WinRust (Lemxy)")));
     }
 }
