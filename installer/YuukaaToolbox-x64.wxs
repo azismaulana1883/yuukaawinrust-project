@@ -2,7 +2,7 @@
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="Yuukaa Toolbox (x64)"
            Language="1033"
-           Version="0.1.1.0"
+           Version="0.1.2.0"
            Manufacturer="Azis Maulana (Yuukaa Developer)"
            UpgradeCode="E4B8C172-3A5D-4F1E-9B2C-81D3E4F5A701"
            Scope="perMachine">

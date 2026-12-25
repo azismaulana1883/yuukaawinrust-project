@@ -230,7 +230,7 @@ pub(super) unsafe fn tiles_drawn() -> [(i32, i32); TILES as usize] {
                 (l as f32, tp as f32)
             }
         };
-        if grab.is_some_and(|g| g.0 as usize == id) {
+        if grab.is_some_and(|g| g.0 as usize == id) || crate::static_ui() {
             *p = to;
         } else {
             *p = (glide(p.0, to.0, dt), glide(p.1, to.1, dt));

@@ -27,8 +27,11 @@ pub(super) unsafe fn now_ms() -> u64 {
 /// Eased 0..1 hover value of one element: glides toward `on` (1) / off (0) instead of jumping. Sets BUSY while it moves,
 /// the painter then schedules another frame.
 pub(super) unsafe fn hv(key: i32, on: bool) -> f32 {
-    let now = now_ms();
     let target = if on { 1.0 } else { 0.0 };
+    if crate::static_ui() {
+        return target;
+    }
+    let now = now_ms();
     let v = HV.with_borrow_mut(|m| {
         let e = m.entry(key).or_insert((0.0, now));
         let dt = now.saturating_sub(e.1).min(50) as f32; // a long pause must not make the first frame jump
@@ -61,6 +64,9 @@ pub(super) unsafe fn press(key: i32) {
 
 /// 1.0 right after the click, easing to 0 over 320 ms (keeps the painter running meanwhile).
 pub(super) unsafe fn press_t(key: i32) -> f32 {
+    if crate::static_ui() {
+        return 0.0;
+    }
     let (k, t0) = PRESS.get();
     let t = now_ms().saturating_sub(t0) as f32 / 320.0;
     if k != key || t >= 1.0 {
@@ -131,6 +137,10 @@ pub(super) unsafe fn edge_watch(hwnd: HWND) {
 }
 
 pub(super) unsafe fn bar_anim(hwnd: HWND) {
+    if crate::static_ui() {
+        bar_step(hwnd);
+        return;
+    }
     BAR_T.set(now_ms());
     SetTimer(hwnd, 5, 15, None);
 }
@@ -144,7 +154,7 @@ pub(super) unsafe fn bar_step(hwnd: HWND) {
     let p = BAR_P.get();
     // the dock answers the pointer: in in a fifth of a second, out in a seventh (WinRust's bar keeps its calmer pace)
     let (rise, fall) = if mac_dock() { (200.0, 150.0) } else { (380.0, 240.0) };
-    let p = if p < target { (p + dt / rise).min(target) } else { (p - dt / fall).max(target) };
+    let p = if crate::static_ui() { target } else if p < target { (p + dt / rise).min(target) } else { (p - dt / fall).max(target) };
     BAR_P.set(p);
     if mac_dock() {
         // lying down or standing up, as far as it has come (before anything is painted: the first frame leans too)

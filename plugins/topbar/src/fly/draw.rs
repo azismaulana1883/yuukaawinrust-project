@@ -139,7 +139,7 @@ pub(super) unsafe fn paint(hw: HWND, k: Kind) {
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
-    if BUSY.get() {
+    if BUSY.get() && !crate::static_ui() {
         SetTimer(hw, 2, 16, None); // next animation frame
     } else {
         KillTimer(hw, 2);

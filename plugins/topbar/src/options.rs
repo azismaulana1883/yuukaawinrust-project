@@ -150,6 +150,44 @@ pub(super) fn lnk_uses(lnk: &std::path::Path) -> u32 {
     uses(&lnk.file_stem().unwrap_or_default().to_string_lossy().to_lowercase())
 }
 
+pub(crate) fn parse_static_override(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" | "static" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// True when Static UI mode is active (WinRust `static-ui.txt = 1` or Windows client-area animations turned off).
+pub(crate) fn static_ui() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    static CHECKED_MS: AtomicU64 = AtomicU64::new(0);
+    static CACHED: AtomicBool = AtomicBool::new(false);
+    let now = unsafe { GetTickCount64() };
+    let prev = CHECKED_MS.load(Relaxed);
+    if prev == 0 || now.saturating_sub(prev) >= 1000 {
+        CHECKED_MS.store(now.max(1), Relaxed);
+        let override_flag = std::env::var_os("ProgramData")
+            .map(|p| PathBuf::from(p).join("WinRust").join("static-ui.txt"))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| parse_static_override(&s));
+        let active = match override_flag {
+            Some(v) => v,
+            None => unsafe {
+                let mut anim: i32 = 1;
+                // SPI_GETCLIENTAREAANIMATION = 0x1042: false (0) when Windows animations are disabled.
+                SystemParametersInfoW(0x1042, 0, (&mut anim as *mut i32).cast(), 0) != 0 && anim == 0
+            },
+        };
+        CACHED.store(active, Relaxed);
+    }
+    CACHED.load(Relaxed)
+}
+
 pub(super) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -164,5 +202,14 @@ mod tests {
         assert!(prtsc_region_of(1));
         assert!(!prtsc_region_of(2));
         assert!(!prtsc_region_of(u32::MAX));
+    }
+
+    #[test]
+    fn static_override_parsing_handles_flags() {
+        assert_eq!(parse_static_override("1\n"), Some(true));
+        assert_eq!(parse_static_override("true"), Some(true));
+        assert_eq!(parse_static_override("0"), Some(false));
+        assert_eq!(parse_static_override("off"), Some(false));
+        assert_eq!(parse_static_override("  "), None);
     }
 }

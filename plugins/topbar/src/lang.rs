@@ -358,6 +358,22 @@ pub(crate) unsafe fn stop() {
     LANG_WORK.lock().unwrap().take();
 }
 
+pub(crate) fn should_poll_lang(fullscreen: bool, prev_fg: isize, cur_fg: isize) -> bool {
+    !fullscreen || prev_fg != cur_fg
+}
+
+pub(crate) unsafe fn refresh_lang_tick() {
+    thread_local! {
+        static LAST_FG: Cell<isize> = const { Cell::new(0) };
+    }
+    let cur = GetForegroundWindow() as isize;
+    let prev = LAST_FG.replace(cur);
+    if !should_poll_lang(FULLSCREEN.load(Relaxed), prev, cur) {
+        return;
+    }
+    refresh_lang();
+}
+
 pub(crate) unsafe fn refresh_lang() {
     if LANG_BUSY.swap(true, Relaxed) {
         return;
@@ -413,6 +429,13 @@ mod tests {
         assert_eq!(layout_short("00020418", "ROM"), "ROP");
         assert_eq!(layout_short("00010418", "ROM"), "ROS");
         assert_eq!(layout_short("00000410", "ITA"), "ITA");
+    }
+
+    #[test]
+    fn fullscreen_skips_redundant_lang_polling() {
+        assert!(super::should_poll_lang(false, 100, 100));
+        assert!(super::should_poll_lang(true, 100, 200));
+        assert!(!super::should_poll_lang(true, 100, 100));
     }
 }
 

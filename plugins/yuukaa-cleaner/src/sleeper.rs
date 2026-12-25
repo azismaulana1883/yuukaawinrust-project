@@ -144,6 +144,10 @@ pub fn process_exe_name(pid: u32) -> Option<String> {
     }
 }
 
+fn should_track_throttle(power_ok: bool, prio_ok: bool) -> bool {
+    power_ok || prio_ok
+}
+
 /// Applies or removes Windows Eco Mode (EcoQoS + Below Normal priority).
 pub fn set_eco_mode(pid: u32, enable: bool, tracked: &mut HashMap<u32, SleepState>) -> Result<(), String> {
     if is_protected_process("", pid, std::process::id()) {
@@ -160,17 +164,17 @@ pub fn set_eco_mode(pid: u32, enable: bool, tracked: &mut HashMap<u32, SleepStat
             ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
             StateMask: if enable { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
         };
-        let ok = SetProcessInformation(
+        let power_ok = SetProcessInformation(
             h,
             ProcessPowerThrottling,
             (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
             size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
         ) != 0;
         let prio = if enable { BELOW_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS };
-        let _ = SetPriorityClass(h, prio);
+        let prio_ok = SetPriorityClass(h, prio) != 0;
         CloseHandle(h);
-        if !ok {
-            return Err("SetProcessInformation failed".into());
+        if !should_track_throttle(power_ok, prio_ok) {
+            return Err("SetProcessInformation and SetPriorityClass failed".into());
         }
     }
     if enable {
@@ -240,5 +244,13 @@ mod tests {
         assert!(is_protected_process("YuukaaCleaner.exe", 9999, 9999));
         assert!(is_protected_process("anything.exe", 4, 9999));
         assert!(!is_protected_process("chrome.exe", 4321, 9999));
+    }
+
+    #[test]
+    fn throttle_tracking_accepts_priority_fallback() {
+        assert!(should_track_throttle(true, true));
+        assert!(should_track_throttle(false, true));
+        assert!(should_track_throttle(true, false));
+        assert!(!should_track_throttle(false, false));
     }
 }

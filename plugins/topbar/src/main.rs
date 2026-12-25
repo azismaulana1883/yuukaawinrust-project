@@ -871,7 +871,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             refresh_lang();
         }
-        WM_TIMER if wp == LANG_TIMER => refresh_lang(),
+        WM_TIMER if wp == LANG_TIMER => refresh_lang_tick(),
         LANG_READY => lang_ready(hwnd),
         WM_TIMER if wp == 9 => _ = InvalidateRect(hwnd, null(), 0), // the next charging bar
         WM_TIMER if wp == 4 => {

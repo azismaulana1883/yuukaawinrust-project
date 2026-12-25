@@ -105,10 +105,16 @@ pub(super) unsafe fn fly_toggle() {
     let (x, y) = fly_pos(fw, fh);
     TF_ANIM.set((now_ms(), x, y));
     SetWindowRgn(w, CreateRoundRectRgn(0, 0, fw + 1, fh + 1, rr(12), rr(12)), 1);
-    SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA); // tf_step fades it in
-    SetWindowPos(w, HWND_TOPMOST, x, y + tf_slide(0.0), fw, fh, SWP_SHOWWINDOW);
-    InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
-    SetTimer(w, 1, 15, None);
+    if crate::static_ui() {
+        SetLayeredWindowAttributes(w, 0, 255, LWA_ALPHA);
+        SetWindowPos(w, HWND_TOPMOST, x, y, fw, fh, SWP_SHOWWINDOW);
+        InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
+    } else {
+        SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA); // tf_step fades it in
+        SetWindowPos(w, HWND_TOPMOST, x, y + tf_slide(0.0), fw, fh, SWP_SHOWWINDOW);
+        InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
+        SetTimer(w, 1, 15, None);
+    }
     SetForegroundWindow(w); // Escape dismisses the panel while it has focus
 }
 
@@ -179,6 +185,9 @@ pub(super) unsafe fn tf_slide(e: f32) -> i32 {
 
 /// Opening progress 0..1 of the tray flyout, eased, and of its icon `n` (each one starts 25 ms after the previous).
 pub(super) unsafe fn tf_progress(n: i32) -> f32 {
+    if crate::static_ui() {
+        return 1.0;
+    }
     let age = now_ms().saturating_sub(TF_ANIM.get().0) as f32;
     ease(((age - 25.0 * n as f32) / 200.0).clamp(0.0, 1.0))
 }

@@ -328,6 +328,9 @@ pub(crate) fn compute_widths(avail: i32, gap: i32, compact_n: i32, labeled_n: i3
 
 /// The x to draw `key` at when its slot is at `target`: a step of the glide from where it was; asks for another frame until it arrives.
 pub(super) fn slide_x(key: &Option<DragButton>, target: i32) -> i32 {
+    if crate::static_ui() {
+        return target;
+    }
     let Some(key) = key else { return target };
     SLIDE.with_borrow_mut(|v| {
         let at = match v.iter_mut().find(|(k, _)| k == key) {

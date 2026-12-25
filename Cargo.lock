@@ -4007,7 +4007,15 @@ dependencies = [
 
 [[package]]
 name = "yuukaa-toolbox"
-version = "0.1.1"
+version = "0.1.2"
+dependencies = [
+ "embed-resource",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "yuukaa-usb-writer"
+version = "0.1.0"
 dependencies = [
  "embed-resource",
  "windows-sys 0.61.2",

@@ -704,7 +704,7 @@ fn opening_opacity(now: u64) -> f32 {
 unsafe fn anim_step(hw: HWND) {
     let now = now_ms();
     let (g, gt0, gpos) = GHOST.get();
-    if crate::mac() {
+    if crate::mac() || crate::static_ui() {
         if hw == g {
             kill_ghost();
         } else {

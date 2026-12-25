@@ -905,6 +905,9 @@ fn tile_glide_current(key: &str, now: std::time::Instant) -> (f32, f32) {
 }
 
 pub(super) fn tile_glide_offset(key: &str, now: std::time::Instant) -> (i32, i32) {
+    if crate::static_ui() {
+        return (0, 0);
+    }
     let (off, active) = TILE_GLIDE.with_borrow_mut(|m| {
         let Some(&(dx, dy, t0)) = m.get(key) else { return ((0, 0), false) };
         let elapsed = now.saturating_duration_since(t0).as_secs_f32() * 1000.0;

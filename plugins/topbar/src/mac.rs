@@ -17,6 +17,9 @@ thread_local! {
 
 /// 0..1 over 260 ms after an icon first appears on the dock: a new window's icon pops in instead of snapping into place.
 unsafe fn appear(key: isize) -> f32 {
+    if crate::static_ui() {
+        return 1.0;
+    }
     let now = now_ms();
     let t0 = SEEN.with_borrow_mut(|m| {
         if m.len() > 512 {
@@ -498,6 +501,9 @@ pub(crate) unsafe fn bounce(key: isize, attention: bool) {
 /// How high the icon of `key` is in its bounce now (0 = resting). `running`: its window is up, the launch bounce ends
 /// with the hop it is in.
 unsafe fn hop(key: isize, running: bool, attention: bool) -> f32 {
+    if crate::static_ui() {
+        return 0.0;
+    }
     const PERIOD: f32 = 420.0;
     let now = now_ms();
     if attention {

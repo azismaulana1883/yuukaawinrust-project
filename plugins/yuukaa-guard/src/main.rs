@@ -490,6 +490,9 @@ impl AppState {
     fn start_folder_scan(&mut self, roots: Vec<PathBuf>, deep_mode: bool, label: &str) {
         self.scanning = true;
         self.busy = true;
+        if unsafe { IsWindowVisible(self.hwnd) != 0 } {
+            unsafe { SetTimer(self.hwnd, TIMER_ANIM, 150, None) };
+        }
         self.hits.clear();
         self.selected_hit_idx = None;
         self.scroll_y = 0;
@@ -527,6 +530,7 @@ impl AppState {
                 WorkerMsg::ScanDone(p) => {
                     self.scanning = false;
                     self.busy = false;
+                    unsafe { KillTimer(self.hwnd, TIMER_ANIM) };
                     self.scanned_count = p.scanned_files;
                     self.skipped_dirs = p.skipped_dirs;
                     self.scan_current_path.clear();
@@ -540,6 +544,7 @@ impl AppState {
                 WorkerMsg::SingleFileDone(file, hit) => {
                     self.scanning = false;
                     self.busy = false;
+                    unsafe { KillTimer(self.hwnd, TIMER_ANIM) };
                     self.scanned_count = 1;
                     self.hits.clear();
                     if let Some(h) = hit {
@@ -1256,6 +1261,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_CLOSE => {
+            unsafe { KillTimer(hwnd, TIMER_ANIM) };
             if is_installed_mode() {
                 unsafe { ShowWindow(hwnd, SW_HIDE) };
                 0
@@ -1270,6 +1276,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 unsafe {
                     ShowWindow(hwnd, SW_RESTORE);
                     SetForegroundWindow(hwnd);
+                    if state.scanning {
+                        SetTimer(hwnd, TIMER_ANIM, 150, None);
+                    }
                     InvalidateRect(hwnd, null(), 0);
                 }
             } else if ev == WM_RBUTTONUP {
@@ -1282,6 +1291,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 IDM_OPEN => unsafe {
                     ShowWindow(hwnd, SW_RESTORE);
                     SetForegroundWindow(hwnd);
+                    if state.scanning {
+                        SetTimer(hwnd, TIMER_ANIM, 150, None);
+                    }
                     InvalidateRect(hwnd, null(), 0);
                 },
                 IDM_QUICK_SCAN => {
@@ -1311,8 +1323,29 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
+/// Parses CLI startup flags for headless DB sync, silent tray start, and auto Live Shield activation.
+fn parse_startup_flags<I, S>(args: I) -> (bool, bool, bool)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut sync_public = false;
+    let mut start_tray = false;
+    let mut start_shield = false;
+    for raw in args {
+        match raw.as_ref().trim().to_ascii_lowercase().as_str() {
+            "--sync-public" => sync_public = true,
+            "--tray" | "-tray" | "--background" | "--minimized" => start_tray = true,
+            "--shield" | "-shield" => start_shield = true,
+            _ => {}
+        }
+    }
+    (sync_public, start_tray, start_shield)
+}
+
 fn main() {
-    if std::env::args().any(|a| a == "--sync-public") {
+    let (sync_public, start_tray, start_shield) = parse_startup_flags(std::env::args().skip(1));
+    if sync_public {
         let code = match db::sync_public_feeds(&db::default_db_path(), true) {
             Ok(_) => 0,
             Err(_) => 1,
@@ -1336,12 +1369,13 @@ fn main() {
     unsafe { RegisterClassW(&wc) };
 
     let title = wide("YuukaaGuard — Created by Azis Maulana (Yuukaa Developer)");
+    let style = if start_tray { WS_OVERLAPPEDWINDOW } else { WS_OVERLAPPEDWINDOW | WS_VISIBLE };
     let hwnd = unsafe {
         CreateWindowExW(
             0,
             cls.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             940,
@@ -1365,10 +1399,14 @@ fn main() {
     if dpi > 0 {
         state.dpi = dpi;
     }
+    if start_shield {
+        let tx = state.shield_tx.clone();
+        state.shield.start(hwnd, WM_SHIELD_EVENT, tx);
+        state.status = "Live Folder Shield ON — watching Downloads, Temp, Desktop & Startup.".into();
+    }
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         add_tray_icon(hwnd);
-        SetTimer(hwnd, TIMER_ANIM, 150, None);
     }
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -1379,4 +1417,16 @@ fn main() {
         }
     }
     unsafe { CoUninitialize() };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_startup_flags;
+
+    #[test]
+    fn startup_flags_parse_tray_and_shield() {
+        assert_eq!(parse_startup_flags(["--tray", "--shield"]), (false, true, true));
+        assert_eq!(parse_startup_flags(["--sync-public"]), (true, false, false));
+        assert_eq!(parse_startup_flags(["--background"]), (false, true, false));
+    }
 }

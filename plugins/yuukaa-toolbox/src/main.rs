@@ -2,6 +2,8 @@
 //! Yuukaa Toolbox — Pure Rust Windows Control Center & Tweaks Utility.
 //! Created by Azis Maulana (Yuukaa Developer).
 
+mod drivers;
+
 use std::{
     fs,
     os::windows::process::CommandExt,
@@ -18,7 +20,7 @@ use windows_sys::Win32::{
         Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
         LibraryLoader::GetModuleHandleW,
         Registry::{
-            HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ,
+            HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ,
             RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
         },
     },
@@ -52,6 +54,7 @@ const C_RED: COLORREF = 0x004444EF;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Switches,
+    Drivers,
     Apps,
     QuickInstall,
     About,
@@ -60,18 +63,29 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     TabSwitches,
+    TabDrivers,
     TabApps,
     TabInstall,
     TabAbout,
     RestartAdmin,
     RefreshStatus,
     ToggleWindowsUpdate,
+    ToggleWifiLocation,
+    ToggleStaticUi,
     ToggleShellMode,
+    ToggleUwpRuntime,
+    ToggleDefender,
     ToggleTaskMgrIfeo,
     ToggleSearchMode,
+    TogglePrinterBio,
     TogglePowerPlan,
     ToggleHibernation,
-    OpenDefenderSettings,
+    DrvScanHardware,
+    DrvCheckOnline,
+    DrvTempWuInstall,
+    DrvOpenVendorPage,
+    DrvBackupOffline,
+    DrvRestoreOffline,
     LaunchApp(usize),
     WingetInstall(usize),
 }
@@ -89,6 +103,12 @@ struct AppEntry {
 }
 
 const APPS: &[AppEntry] = &[
+    AppEntry {
+        name: "Chrome-RS (Rust Browser)",
+        exe: "chrome-rs.exe",
+        suite_folder: false,
+        desc: "Ultra-light Pure-Rust browser (~3 MB binary, ~35 MB RAM)",
+    },
     AppEntry {
         name: "YuukaaCleaner",
         exe: "YuukaaCleaner.exe",
@@ -196,18 +216,33 @@ const WU_TASKS: &[&str] = &[
     r"\Microsoft\Windows\UpdateOrchestrator\Schedule Scan Static Task",
     r"\Microsoft\Windows\UpdateOrchestrator\UpdateModelTask",
     r"\Microsoft\Windows\UpdateOrchestrator\USO_UxBroker",
+    r"\Microsoft\Windows\WaaSMedic\PerformRemediation",
+];
+
+const UWP_SHELL_EXES: &[&str] = &[
+    "ShellAppRuntime.exe",
+    "StartMenuExperienceHost.exe",
+    "ShellExperienceHost.exe",
+    "CrossDeviceResume.exe",
+    "Widgets.exe",
+    "WidgetService.exe",
 ];
 
 #[derive(Clone)]
 struct SysStatus {
     is_admin: bool,
     wu_disabled: bool,
-    topbar_running: bool,
+    wifi_location_on: bool,
+    static_ui_on: bool,
+    rust_shell_active: bool,
+    uwp_blocked: bool,
     taskmgr_ifeo: bool,
     search_rust: bool,
+    printer_bio_off: bool,
     high_perf_power: bool,
     hibernation_off: bool,
     defender_active: bool,
+    tamper_protection_on: bool,
     guard_sigs: String,
     active_power_guid: String,
 }
@@ -217,12 +252,17 @@ impl Default for SysStatus {
         Self {
             is_admin: false,
             wu_disabled: false,
-            topbar_running: false,
+            wifi_location_on: true,
+            static_ui_on: false,
+            rust_shell_active: false,
+            uwp_blocked: false,
             taskmgr_ifeo: false,
             search_rust: false,
+            printer_bio_off: false,
             high_perf_power: false,
             hibernation_off: false,
             defender_active: true,
+            tamper_protection_on: true,
             guard_sigs: "Checking...".into(),
             active_power_guid: String::new(),
         }
@@ -231,6 +271,7 @@ impl Default for SysStatus {
 
 struct WorkerResult {
     status: Option<SysStatus>,
+    drivers: Option<drivers::DriverSnapshot>,
     message: String,
     busy_done: bool,
 }
@@ -242,6 +283,7 @@ struct AppState {
     busy: bool,
     status_line: String,
     sys: SysStatus,
+    drivers: drivers::DriverSnapshot,
     hit_boxes: Vec<HitBox>,
     hover: Option<Action>,
     tx: Sender<WorkerResult>,
@@ -258,6 +300,7 @@ impl AppState {
             busy: false,
             status_line: "Ready — Created by Azis Maulana (Yuukaa Developer)".into(),
             sys: read_live_status(),
+            drivers: drivers::DriverSnapshot::default(),
             hit_boxes: Vec::new(),
             hover: None,
             tx,
@@ -274,6 +317,9 @@ impl AppState {
             if let Some(st) = res.status {
                 self.sys = st;
             }
+            if let Some(drv) = res.drivers {
+                self.drivers = drv;
+            }
             if !res.message.is_empty() {
                 self.status_line = res.message;
             }
@@ -287,6 +333,13 @@ impl AppState {
     where
         F: FnOnce() -> Result<String, String> + Send + 'static,
     {
+        self.run_bg_drv(busy_msg, move || task().map(|m| (m, None)));
+    }
+
+    fn run_bg_drv<F>(&mut self, busy_msg: &str, task: F)
+    where
+        F: FnOnce() -> Result<(String, Option<drivers::DriverSnapshot>), String> + Send + 'static,
+    {
         if self.busy {
             return;
         }
@@ -295,13 +348,14 @@ impl AppState {
         let tx = self.tx.clone();
         let hwnd = self.hwnd as isize;
         thread::spawn(move || {
-            let msg = match task() {
-                Ok(m) => m,
-                Err(e) => format!("Error: {e}"),
+            let (msg, drv) = match task() {
+                Ok((m, d)) => (m, d),
+                Err(e) => (format!("Error: {e}"), None),
             };
             let st = read_live_status();
             let _ = tx.send(WorkerResult {
                 status: Some(st),
+                drivers: drv,
                 message: msg,
                 busy_done: true,
             });
@@ -312,6 +366,20 @@ impl AppState {
     fn trigger(&mut self, act: Action) {
         match act {
             Action::TabSwitches => self.tab = Tab::Switches,
+            Action::TabDrivers => {
+                self.tab = Tab::Drivers;
+                if self.drivers.system_model.is_empty() && !self.busy {
+                    self.run_bg_drv("Scanning GPU, CPU, laptop model & missing PnP drivers...", || {
+                        let snap = drivers::scan_hardware_snapshot()?;
+                        let msg = if snap.has_basic_display_warn {
+                            "WARNING: Microsoft Basic Display Adapter detected — install GPU driver!".into()
+                        } else {
+                            format!("Hardware scan ready: {} ({} GPU, {} error devices).", snap.system_model, snap.gpus.len(), snap.problems.len())
+                        };
+                        Ok((msg, Some(snap)))
+                    });
+                }
+            }
             Action::TabApps => self.tab = Tab::Apps,
             Action::TabInstall => self.tab = Tab::QuickInstall,
             Action::TabAbout => self.tab = Tab::About,
@@ -337,10 +405,70 @@ impl AppState {
                     set_windows_update_enabled(currently_disabled)
                 });
             }
+            Action::ToggleWifiLocation => {
+                if !self.sys.is_admin {
+                    self.status_line = "Wi-Fi & Location switch requires Administrator — click 'Run as Admin' above.".into();
+                    return;
+                }
+                let want_on = !self.sys.wifi_location_on;
+                self.run_bg("Updating Wi-Fi, WLAN & Location permissions...", move || {
+                    set_wifi_location_enabled(want_on)
+                });
+            }
+            Action::ToggleStaticUi => {
+                let want_static = !self.sys.static_ui_on;
+                self.run_bg("Applying Windows & WinRust Static UI settings...", move || {
+                    set_static_ui_enabled(want_static)
+                });
+            }
             Action::ToggleShellMode => {
-                let want_topbar = !self.sys.topbar_running;
-                self.run_bg("Switching desktop shell mode...", move || {
-                    set_topbar_shell_mode(want_topbar)
+                if !self.sys.is_admin {
+                    self.status_line = "Permanent Rust Shell switch requires Administrator — click 'Run as Admin'.".into();
+                    return;
+                }
+                let want_rust = !self.sys.rust_shell_active;
+                self.run_bg("Switching permanent Windows shell mode...", move || {
+                    set_permanent_rust_shell(want_rust)
+                });
+            }
+            Action::ToggleUwpRuntime => {
+                if !self.sys.is_admin {
+                    self.status_line = "UWP / Store Runtime switch requires Administrator — click 'Run as Admin'.".into();
+                    return;
+                }
+                let allow_uwp = self.sys.uwp_blocked;
+                self.run_bg("Updating UWP ShellAppRuntime state...", move || {
+                    set_uwp_runtime_enabled(allow_uwp)
+                });
+            }
+            Action::ToggleDefender => {
+                if !self.sys.is_admin {
+                    self.status_line = "Windows Defender switch requires Administrator — click 'Run as Admin'.".into();
+                    return;
+                }
+                let disable = self.sys.defender_active;
+                if disable {
+                    let msg = wide(
+                        "Yakin ingin menonaktifkan Windows Defender untuk menghemat ~150-250 MB RAM?\n\n\
+                        Pastikan Anda menggunakan YuukaaGuard atau antivirus lain.\n\
+                        Jika Tamper Protection masih aktif, matikan dulu di Windows Security."
+                    );
+                    let cap = wide("Yuukaa Toolbox — Konfirmasi Defender");
+                    let ans = unsafe {
+                        MessageBoxW(
+                            self.hwnd,
+                            msg.as_ptr(),
+                            cap.as_ptr(),
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                        )
+                    };
+                    if ans != IDYES {
+                        self.status_line = "Defender disable cancelled — protection stays active.".into();
+                        return;
+                    }
+                }
+                self.run_bg("Updating Windows Defender configuration...", move || {
+                    set_defender_enabled(!disable)
                 });
             }
             Action::ToggleTaskMgrIfeo => {
@@ -363,6 +491,16 @@ impl AppState {
                     set_search_replacement(enable_rust)
                 });
             }
+            Action::TogglePrinterBio => {
+                if !self.sys.is_admin {
+                    self.status_line = "Printer & Biometric service switch requires Administrator — click 'Run as Admin'.".into();
+                    return;
+                }
+                let enable = self.sys.printer_bio_off;
+                self.run_bg("Updating Spooler & WbioSrvc services...", move || {
+                    set_printer_bio_enabled(enable)
+                });
+            }
             Action::TogglePowerPlan => {
                 let to_high_perf = !self.sys.high_perf_power;
                 self.run_bg("Switching Windows power plan...", move || {
@@ -379,9 +517,73 @@ impl AppState {
                     set_hibernation(enable_hiber)
                 });
             }
-            Action::OpenDefenderSettings => {
-                let _ = shell_open("windowsdefender://threat/");
-                self.status_line = "Opened Windows Security (Defender stays enabled alongside YuukaaGuard).".into();
+            Action::DrvScanHardware => {
+                self.run_bg_drv("Scanning GPU, CPU, laptop model & missing PnP drivers...", || {
+                    let snap = drivers::scan_hardware_snapshot()?;
+                    let msg = if snap.has_basic_display_warn {
+                        "WARNING: Microsoft Basic Display Adapter detected — install GPU driver!".into()
+                    } else {
+                        format!("Detected {} — {} GPU adapter(s), {} error device(s).", snap.system_model, snap.gpus.len(), snap.problems.len())
+                    };
+                    Ok((msg, Some(snap)))
+                });
+            }
+            Action::DrvCheckOnline => {
+                let mut cur = self.drivers.clone();
+                self.run_bg_drv("Checking Microsoft Update Catalog & vendor info online...", move || {
+                    if cur.system_model.is_empty() {
+                        cur = drivers::scan_hardware_snapshot()?;
+                    }
+                    let hits = drivers::enrich_online_catalog(&mut cur);
+                    let msg = if hits > 0 {
+                        format!("Online catalog lookup matched {hits} WHQL driver entry/entries.")
+                    } else {
+                        "No exact Microsoft Catalog match — click Vendor Page or Temp-WU Install.".into()
+                    };
+                    Ok((msg, Some(cur)))
+                });
+            }
+            Action::DrvTempWuInstall => {
+                if !self.sys.is_admin {
+                    self.status_line = "Temp-WU driver install requires Administrator — click 'Run as Admin' above.".into();
+                    return;
+                }
+                let relock = self.sys.wu_disabled;
+                self.run_bg_drv("Temporarily unlocking Windows Update for WHQL Driver scan & install...", move || {
+                    let res_msg = drivers::temp_wu_install_drivers(relock)?;
+                    let snap = drivers::scan_hardware_snapshot().ok();
+                    Ok((res_msg, snap))
+                });
+            }
+            Action::DrvOpenVendorPage => {
+                let url = drivers::best_vendor_url(&self.drivers);
+                match open_url_shell(&url) {
+                    Ok(()) => self.status_line = format!("Opened official driver lookup: {url}"),
+                    Err(e) => self.status_line = format!("Failed to open browser: {e}"),
+                }
+            }
+            Action::DrvBackupOffline => {
+                if !self.sys.is_admin {
+                    self.status_line = "Driver export (dism) requires Administrator — click 'Run as Admin' above.".into();
+                    return;
+                }
+                let mut cur = self.drivers.clone();
+                self.run_bg_drv("Exporting installed 3rd-party .inf drivers to C:\\YuukaaDriversBackup...", move || {
+                    let msg = drivers::backup_drivers_offline()?;
+                    cur.backup_inf_count = drivers::count_backup_infs();
+                    Ok((msg, Some(cur)))
+                });
+            }
+            Action::DrvRestoreOffline => {
+                if !self.sys.is_admin {
+                    self.status_line = "Offline driver install (pnputil) requires Administrator — click 'Run as Admin' above.".into();
+                    return;
+                }
+                self.run_bg_drv("Installing drivers from C:\\YuukaaDriversBackup...", || {
+                    let msg = drivers::restore_drivers_offline()?;
+                    let snap = drivers::scan_hardware_snapshot().ok();
+                    Ok((msg, snap))
+                });
             }
             Action::LaunchApp(idx) => {
                 if let Some(app) = APPS.get(idx) {
@@ -573,7 +775,26 @@ fn read_live_status() -> SysStatus {
     );
     let wu_disabled = wu_disabled_from_state(wu_start, uso_start, no_auto);
 
-    let topbar_running = is_topbar_process_running();
+    let winlogon_shell = reg_query_sz(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+        "Shell",
+    )
+    .unwrap_or_default();
+    let rust_shell_active = winlogon_shell.to_ascii_lowercase().contains("rs-shell.exe")
+        || (is_topbar_process_running()
+            && reg_query_sz(
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\explorer.exe",
+                "Debugger",
+            )
+            .is_some());
+    let uwp_blocked = reg_query_sz(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\ShellAppRuntime.exe",
+        "Debugger",
+    )
+    .is_some();
     let taskmgr_ifeo = reg_query_sz(
         HKEY_LOCAL_MACHINE,
         r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe",
@@ -589,6 +810,17 @@ fn read_live_status() -> SysStatus {
         "Debugger",
     )
     .is_some();
+    let spooler_off = reg_query_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\Spooler",
+        "Start",
+    ) == Some(4);
+    let wbio_off = reg_query_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\WbioSrvc",
+        "Start",
+    ) == Some(4);
+    let printer_bio_off = spooler_off && wbio_off;
 
     let power_out = run_cmd_hidden("powercfg", &["/getactivescheme"]).unwrap_or_default();
     let guid = parse_power_plan_guid(&power_out).unwrap_or_default();
@@ -602,17 +834,75 @@ fn read_live_status() -> SysStatus {
         r"SYSTEM\CurrentControlSet\Services\WinDefend",
         "Start",
     );
-    let defender_active = defender_start != Some(4);
+    let defender_policy_off = reg_query_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Policies\Microsoft\Windows Defender",
+        "DisableAntiSpyware",
+    ) == Some(1);
+    let defender_active = defender_start != Some(4) && !defender_policy_off;
+    let tamper_protection_on = reg_query_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows Defender\Features",
+        "TamperProtection",
+    )
+    .is_some_and(|v| v == 5 || v == 1);
+
+    let lfsvc_start = reg_query_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\lfsvc",
+        "Start",
+    );
+    let wlan_start = reg_query_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\WlanSvc",
+        "Start",
+    );
+    let loc_val = reg_query_sz(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
+        "Value",
+    );
+    let loc_np = reg_query_sz(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location\NonPackaged",
+        "Value",
+    );
+    let wifi_location_on = lfsvc_start != Some(4)
+        && wlan_start != Some(4)
+        && loc_val.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("Allow"))
+        && loc_np.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("Allow"));
+
+    let drag_full = reg_query_sz(HKEY_CURRENT_USER, r"Control Panel\Desktop", "DragFullWindows");
+    let min_anim = reg_query_sz(HKEY_CURRENT_USER, r"Control Panel\Desktop\WindowMetrics", "MinAnimate");
+    let transp = reg_query_dword(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "EnableTransparency",
+    );
+    let override_txt = std::env::var_os("ProgramData")
+        .map(|p| PathBuf::from(p).join("WinRust").join("static-ui.txt"))
+        .and_then(|p| fs::read_to_string(p).ok());
+    let static_ui_on = static_ui_from_state(
+        drag_full.as_deref(),
+        min_anim.as_deref(),
+        transp,
+        override_txt.as_deref(),
+    );
 
     SysStatus {
         is_admin,
         wu_disabled,
-        topbar_running,
+        wifi_location_on,
+        static_ui_on,
+        rust_shell_active,
+        uwp_blocked,
         taskmgr_ifeo,
         search_rust,
+        printer_bio_off,
         high_perf_power,
         hibernation_off,
         defender_active,
+        tamper_protection_on,
         guard_sigs: read_guard_sig_summary(),
         active_power_guid: guid,
     }
@@ -740,6 +1030,10 @@ fn set_windows_update_enabled(enable: bool) -> Result<String, String> {
             "/v", "Start", "/t", "REG_DWORD", "/d", "2", "/f",
         ])?;
         let _ = run_reg(&[
+            "add", r"HKLM\SYSTEM\CurrentControlSet\Services\DoSvc",
+            "/v", "Start", "/t", "REG_DWORD", "/d", "2", "/f",
+        ]);
+        let _ = run_reg(&[
             "add", r"HKLM\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc",
             "/v", "Start", "/t", "REG_DWORD", "/d", "3", "/f",
         ]);
@@ -753,6 +1047,7 @@ fn set_windows_update_enabled(enable: bool) -> Result<String, String> {
     } else {
         let _ = run_cmd_hidden("sc", &["stop", "wuauserv"]);
         let _ = run_cmd_hidden("sc", &["stop", "UsoSvc"]);
+        let _ = run_cmd_hidden("sc", &["stop", "DoSvc"]);
         run_reg(&[
             "add", r"HKLM\SYSTEM\CurrentControlSet\Services\wuauserv",
             "/v", "Start", "/t", "REG_DWORD", "/d", "4", "/f",
@@ -761,6 +1056,10 @@ fn set_windows_update_enabled(enable: bool) -> Result<String, String> {
             "add", r"HKLM\SYSTEM\CurrentControlSet\Services\UsoSvc",
             "/v", "Start", "/t", "REG_DWORD", "/d", "4", "/f",
         ])?;
+        let _ = run_reg(&[
+            "add", r"HKLM\SYSTEM\CurrentControlSet\Services\DoSvc",
+            "/v", "Start", "/t", "REG_DWORD", "/d", "4", "/f",
+        ]);
         let medic_ok = run_reg(&[
             "add", r"HKLM\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc",
             "/v", "Start", "/t", "REG_DWORD", "/d", "4", "/f",
@@ -768,6 +1067,8 @@ fn set_windows_update_enabled(enable: bool) -> Result<String, String> {
         .is_ok();
         for (val, data) in [
             ("SetDisableUXWUAccess", "1"),
+            ("DisableWindowsUpdateAccess", "1"),
+            ("ExcludeWUDriversInQualityUpdate", "1"),
             ("DoNotConnectToWindowsUpdateInternetLocations", "1"),
         ] {
             run_reg(&[
@@ -785,40 +1086,55 @@ fn set_windows_update_enabled(enable: bool) -> Result<String, String> {
             let _ = run_cmd_hidden("schtasks", &["/Change", "/TN", tn, "/Disable"]);
         }
         if medic_ok {
-            Ok("Windows Update DISABLED (wuauserv, UsoSvc, WaaSMedicSvc + policies + 5 tasks).".into())
+            Ok("Windows Update PERMANENTLY LOCKED (services, DeliveryOpt, policies & tasks).".into())
         } else {
-            Ok("Windows Update DISABLED (wuauserv, UsoSvc + policies + 5 tasks; WaaSMedicSvc protected by TrustedInstaller).".into())
+            Ok("Windows Update LOCKED (wuauserv, UsoSvc, DoSvc + policies & tasks).".into())
         }
     }
 }
 
-fn set_topbar_shell_mode(enable_topbar: bool) -> Result<String, String> {
-    if enable_topbar {
+fn set_permanent_rust_shell(enable_rust: bool) -> Result<String, String> {
+    let winlogon = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
+    let ex_ifeo = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\explorer.exe";
+    if enable_rust {
         let topbar = resolve_tool_path("topbar.exe", false)
-            .ok_or_else(|| "topbar.exe not found — install WinRust-Custom.exe or Win11-Yuukaa first.".to_string())?;
+            .ok_or_else(|| "topbar.exe not found on this PC.".to_string())?;
+        let sh = resolve_tool_path("rs-shell.exe", false)
+            .ok_or_else(|| "rs-shell.exe not found on this PC.".to_string())?;
+        let fm = resolve_tool_path("rust-explorer.exe", false)
+            .ok_or_else(|| "rust-explorer.exe not found on this PC.".to_string())?;
+
+        run_reg(&[
+            "add", winlogon, "/v", "Shell", "/t", "REG_SZ",
+            "/d", &format!("\"{}\"", sh.display()), "/f",
+        ])?;
+        let _ = run_reg(&["add", winlogon, "/v", "AutoRestartShell", "/t", "REG_DWORD", "/d", "0", "/f"]);
+
+        if let Some(shim) = resolve_tool_path("rs-explorer-shim.exe", false) {
+            run_reg(&[
+                "add", ex_ifeo, "/v", "Debugger", "/t", "REG_SZ",
+                "/d", &format!("\"{}\"", shim.display()), "/f",
+            ])?;
+        }
+        for cls in ["Directory", "Folder", "Drive"] {
+            let c = format!(r"HKLM\SOFTWARE\Classes\{cls}\shell\open\command");
+            let _ = run_reg(&["add", &c, "/ve", "/t", "REG_SZ", "/d", &format!("\"{}\" \"%1\"", fm.display()), "/f"]);
+            let _ = run_reg(&["add", &c, "/v", "DelegateExecute", "/t", "REG_SZ", "/d", "", "/f"]);
+        }
         let _ = run_cmd_hidden("reg", &[
             "add", r"HKCU\Software\rs-shell", "/v", "ReplaceExplorer", "/t", "REG_DWORD", "/d", "1", "/f",
         ]);
         let _ = run_cmd_hidden(topbar.to_string_lossy().as_ref(), &["--restore"]);
+        let _ = run_cmd_hidden("taskkill", &["/IM", "explorer.exe", "/F"]);
         if let Some(reshell) = resolve_tool_path("reshell.exe", false) {
             let _ = Command::new(&reshell).spawn();
         }
-        Command::new(&topbar)
-            .spawn()
-            .map_err(|e| format!("Failed starting topbar.exe: {e}"))?;
-        if let Some(sh) = resolve_tool_path("rs-shell.exe", false) {
-            let _ = Command::new(&sh).arg("--overlay").spawn();
-            let _ = run_cmd_hidden("reg", &[
-                "add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v", "rs-overlay", "/t", "REG_SZ", "/d", &format!("\"{}\" --overlay", sh.display()), "/f",
-            ]);
-        }
-        let _ = run_cmd_hidden("reg", &[
-            "add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-            "/v", "topbar", "/t", "REG_SZ", "/d", &format!("\"{}\"", topbar.display()), "/f",
-        ]);
-        Ok("Switched to Full Rust Shell (topbar + rust-explorer desktop).".into())
+        let _ = Command::new(&sh).spawn();
+        Ok("Permanent Rust Shell ON (Winlogon\\Shell = rs-shell + Explorer IFEO active).".into())
     } else {
+        run_reg(&["add", winlogon, "/v", "Shell", "/t", "REG_SZ", "/d", "explorer.exe", "/f"])?;
+        let _ = run_reg(&["add", winlogon, "/v", "AutoRestartShell", "/t", "REG_DWORD", "/d", "1", "/f"]);
+        let _ = run_reg(&["delete", ex_ifeo, "/v", "Debugger", "/f"]);
         if let Some(topbar) = resolve_tool_path("topbar.exe", false) {
             let _ = run_cmd_hidden(topbar.to_string_lossy().as_ref(), &["--restore"]);
         }
@@ -828,17 +1144,101 @@ fn set_topbar_shell_mode(enable_topbar: bool) -> Result<String, String> {
         let _ = run_cmd_hidden("reg", &[
             "add", r"HKCU\Software\rs-shell", "/v", "ReplaceExplorer", "/t", "REG_DWORD", "/d", "0", "/f",
         ]);
-        let _ = run_cmd_hidden("reg", &[
-            "delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "topbar", "/f",
-        ]);
-        let _ = run_cmd_hidden("reg", &[
-            "delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "YuukaaTopbar", "/f",
-        ]);
-        let _ = run_cmd_hidden("reg", &[
-            "delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "rs-overlay", "/f",
-        ]);
         let _ = Command::new("explorer.exe").spawn();
-        Ok("Restored Standard Windows 11 Taskbar & Desktop shell.".into())
+        Ok("Restored Stock Windows Explorer Shell (sign out / reboot for clean switch).".into())
+    }
+}
+
+fn set_uwp_runtime_enabled(enable: bool) -> Result<String, String> {
+    for exe in UWP_SHELL_EXES {
+        let key = format!(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\{exe}");
+        if enable {
+            let _ = run_reg(&["delete", &key, "/v", "Debugger", "/f"]);
+        } else {
+            run_reg(&["add", &key, "/v", "Debugger", "/t", "REG_SZ", "/d", "cmd.exe /c exit", "/f"])?;
+            let _ = run_cmd_hidden("taskkill", &["/IM", exe, "/F"]);
+        }
+    }
+    if enable {
+        let _ = Command::new(r"C:\Windows\System32\ShellAppRuntime.exe").spawn();
+        Ok("UWP & Store Runtime ENABLED (Microsoft Store / UWP apps allowed).".into())
+    } else {
+        Ok("UWP & Store Hosts BLOCKED (~75+ MB idle RAM saved; Store paused).".into())
+    }
+}
+
+fn set_defender_enabled(enable: bool) -> Result<String, String> {
+    if enable {
+        let _ = run_reg(&["delete", r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender", "/f"]);
+        for (svc, start) in [
+            ("WinDefend", "2"),
+            ("WdNisSvc", "3"),
+            ("Sense", "3"),
+            ("MDCoreSvc", "2"),
+            ("SecurityHealthService", "2"),
+        ] {
+            let _ = run_reg(&[
+                "add", &format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{svc}"),
+                "/v", "Start", "/t", "REG_DWORD", "/d", start, "/f",
+            ]);
+        }
+        let _ = run_cmd_hidden("sc", &["start", "WinDefend"]);
+        Ok("Windows Defender RESTORED (Reboot recommended to reload protection service).".into())
+    } else {
+        let tp = reg_query_dword(
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows Defender\Features",
+            "TamperProtection",
+        );
+        if tp.is_some_and(|v| v == 5 || v == 1) {
+            let _ = shell_open("windowsdefender://threat/");
+            return Err("Tamper Protection is ON — disable 'Tamper protection' in Windows Security first.".into());
+        }
+        let wd_test = run_reg(&[
+            "add", r"HKLM\SYSTEM\CurrentControlSet\Services\WinDefend",
+            "/v", "Start", "/t", "REG_DWORD", "/d", "4", "/f",
+        ]);
+        if let Err(e) = wd_test {
+            let _ = shell_open("windowsdefender://threat/");
+            return Err(format!("Blocked by Tamper Protection/TrustedInstaller ({e}) — turn OFF Tamper Protection in Windows Security."));
+        }
+        for svc in ["WdNisSvc", "Sense", "MDCoreSvc", "SecurityHealthService"] {
+            let _ = run_reg(&[
+                "add", &format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{svc}"),
+                "/v", "Start", "/t", "REG_DWORD", "/d", "4", "/f",
+            ]);
+        }
+        let _ = run_reg(&[
+            "add", r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender",
+            "/v", "DisableAntiSpyware", "/t", "REG_DWORD", "/d", "1", "/f",
+        ]);
+        let _ = run_reg(&[
+            "add", r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection",
+            "/v", "DisableRealtimeMonitoring", "/t", "REG_DWORD", "/d", "1", "/f",
+        ]);
+        let _ = run_reg(&[
+            "add", r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection",
+            "/v", "DisableBehaviorMonitoring", "/t", "REG_DWORD", "/d", "1", "/f",
+        ]);
+        for svc in ["WinDefend", "WdNisSvc", "Sense"] {
+            let _ = run_cmd_hidden("sc", &["stop", svc]);
+        }
+        Ok("Windows Defender DISABLED (Reboot PC/VM to free ~150-250 MB MsMpEng RAM).".into())
+    }
+}
+
+fn set_printer_bio_enabled(enable: bool) -> Result<String, String> {
+    if enable {
+        run_reg(&["add", r"HKLM\SYSTEM\CurrentControlSet\Services\Spooler", "/v", "Start", "/t", "REG_DWORD", "/d", "2", "/f"])?;
+        let _ = run_reg(&["add", r"HKLM\SYSTEM\CurrentControlSet\Services\WbioSrvc", "/v", "Start", "/t", "REG_DWORD", "/d", "3", "/f"]);
+        let _ = run_cmd_hidden("sc", &["start", "Spooler"]);
+        Ok("Print Spooler & Biometric services ENABLED.".into())
+    } else {
+        let _ = run_cmd_hidden("sc", &["stop", "Spooler"]);
+        let _ = run_cmd_hidden("sc", &["stop", "WbioSrvc"]);
+        run_reg(&["add", r"HKLM\SYSTEM\CurrentControlSet\Services\Spooler", "/v", "Start", "/t", "REG_DWORD", "/d", "4", "/f"])?;
+        let _ = run_reg(&["add", r"HKLM\SYSTEM\CurrentControlSet\Services\WbioSrvc", "/v", "Start", "/t", "REG_DWORD", "/d", "4", "/f"]);
+        Ok("Print Spooler & Fingerprint Biometrics DISABLED (RAM saved).".into())
     }
 }
 
@@ -898,6 +1298,139 @@ fn set_hibernation(enable: bool) -> Result<String, String> {
     } else {
         "Hibernation DISABLED (saved hiberfil.sys SSD space).".into()
     })
+}
+
+fn open_url_shell(url: &str) -> Result<(), String> {
+    let op = wide("open");
+    let target = wide(url);
+    let res = unsafe { ShellExecuteW(null_mut(), op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+    if (res as isize) <= 32 {
+        return Err(format!("ShellExecuteW failed ({})", res as isize));
+    }
+    Ok(())
+}
+
+fn static_ui_from_state(
+    drag_full: Option<&str>,
+    min_anim: Option<&str>,
+    transparency: Option<u32>,
+    override_txt: Option<&str>,
+) -> bool {
+    if let Some(txt) = override_txt {
+        let low = txt.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "1" | "true" | "on" | "static") {
+            return true;
+        }
+        if matches!(low.as_str(), "0" | "false" | "off") {
+            return false;
+        }
+    }
+    drag_full.is_some_and(|s| s.trim() == "0")
+        && min_anim.is_some_and(|s| s.trim() == "0")
+        && transparency == Some(0)
+}
+
+fn set_static_ui_enabled(enable: bool) -> Result<String, String> {
+    #[repr(C)]
+    struct AnimInfo {
+        cb_size: u32,
+        min_animate: i32,
+    }
+    let val = if enable { "0" } else { "1" };
+    let dword = if enable { "0" } else { "1" };
+    let vfx = if enable { "2" } else { "0" };
+    let mask = if enable { "9012038010000000" } else { "9E1E078012000000" };
+    let menu_delay = if enable { "0" } else { "400" };
+
+    let _ = run_cmd_hidden("reg", &["add", r"HKCU\Control Panel\Desktop", "/v", "DragFullWindows", "/t", "REG_SZ", "/d", val, "/f"]);
+    let _ = run_cmd_hidden("reg", &["add", r"HKCU\Control Panel\Desktop", "/v", "MenuShowDelay", "/t", "REG_SZ", "/d", menu_delay, "/f"]);
+    let _ = run_cmd_hidden("reg", &["add", r"HKCU\Control Panel\Desktop", "/v", "UserPreferencesMask", "/t", "REG_BINARY", "/d", mask, "/f"]);
+    let _ = run_cmd_hidden("reg", &["add", r"HKCU\Control Panel\Desktop\WindowMetrics", "/v", "MinAnimate", "/t", "REG_SZ", "/d", val, "/f"]);
+    let _ = run_cmd_hidden("reg", &["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects", "/v", "VisualFXSetting", "/t", "REG_DWORD", "/d", vfx, "/f"]);
+    for sub in [
+        "AnimateMinMax", "ComboBoxAnimation", "ControlAnimations", "CursorShadow",
+        "DragFullWindows", "DropShadow", "DWMAeroPeekEnabled", "ListBoxSmoothScrolling",
+        "MenuAnimation", "SelectionFade", "TaskbarAnimations", "TooltipAnimation",
+    ] {
+        let key = format!(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects\{sub}");
+        let _ = run_cmd_hidden("reg", &["add", &key, "/v", "DefaultApplied", "/t", "REG_DWORD", "/d", dword, "/f"]);
+    }
+    let _ = run_cmd_hidden("reg", &["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "/v", "EnableTransparency", "/t", "REG_DWORD", "/d", dword, "/f"]);
+    let _ = run_cmd_hidden("reg", &["add", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "EnableAeroPeek", "/t", "REG_DWORD", "/d", dword, "/f"]);
+    let _ = run_cmd_hidden("reg", &["add", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "AlwaysHibernateThumbnails", "/t", "REG_DWORD", "/d", "0", "/f"]);
+
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        let dir = PathBuf::from(pd).join("WinRust");
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(dir.join("static-ui.txt"), if enable { "1" } else { "0" });
+    }
+
+    let anim_flag = if enable { 0usize } else { 1usize };
+    let drag_flag = if enable { 0u32 } else { 1u32 };
+    let flags = SPIF_UPDATEINIFILE | SPIF_SENDCHANGE;
+    let mut anim_info = AnimInfo { cb_size: size_of::<AnimInfo>() as u32, min_animate: if enable { 0 } else { 1 } };
+    unsafe {
+        // SPI_SETDRAGFULLWINDOWS = 0x0025 (outline drag), SPI_SETANIMATION = 0x0049
+        SystemParametersInfoW(0x0025, drag_flag, null_mut(), flags);
+        SystemParametersInfoW(0x0049, anim_info.cb_size, (&mut anim_info as *mut AnimInfo).cast(), flags);
+        // ClientArea, Menu, ComboBox, ListBox, Tooltip, UIEffects animations
+        for spi in [0x1043u32, 0x1003, 0x1005, 0x1007, 0x1017, 0x103F] {
+            SystemParametersInfoW(spi, 0, anim_flag as *mut _, flags);
+        }
+    }
+    Ok(if enable {
+        "Static UI Mode ACTIVE (DragFullWindows=0, Transparansi & animasi Win11+WinRust OFF).".into()
+    } else {
+        "Standard Windows 11 animations & effects restored.".into()
+    })
+}
+
+fn set_wifi_location_enabled(enable: bool) -> Result<String, String> {
+    if enable {
+        for loc in [
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location\NonPackaged",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location\NonPackaged",
+        ] {
+            let _ = run_reg(&["add", loc, "/v", "Value", "/t", "REG_SZ", "/d", "Allow", "/f"]);
+        }
+        let _ = run_reg(&[
+            "add",
+            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Sensor\Overrides\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}",
+            "/v", "SensorPermissionState", "/t", "REG_DWORD", "/d", "1", "/f",
+        ]);
+        let _ = run_reg(&[
+            "add",
+            r"HKLM\SYSTEM\CurrentControlSet\Services\lfsvc\Service\Configuration",
+            "/v", "Status", "/t", "REG_DWORD", "/d", "1", "/f",
+        ]);
+        for svc in ["WlanSvc", "lfsvc", "Wcmsvc", "Dhcp", "Dnscache"] {
+            let _ = run_reg(&[
+                "add", &format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{svc}"),
+                "/v", "Start", "/t", "REG_DWORD", "/d", "2", "/f",
+            ]);
+            let _ = run_cmd_hidden("sc", &["config", svc, "start=", "auto"]);
+            let _ = run_cmd_hidden("sc", &["start", svc]);
+        }
+        for svc in ["rmsvc", "netprofm", "wcncsvc"] {
+            let _ = run_reg(&[
+                "add", &format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{svc}"),
+                "/v", "Start", "/t", "REG_DWORD", "/d", "3", "/f",
+            ]);
+            let _ = run_cmd_hidden("sc", &["start", svc]);
+        }
+        Ok("Wi-Fi, WLAN & Location ENABLED (WlanSvc, lfsvc, rmsvc & desktop app consent Allow).".into())
+    } else {
+        for loc in [
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location\NonPackaged",
+        ] {
+            let _ = run_reg(&["add", loc, "/v", "Value", "/t", "REG_SZ", "/d", "Deny", "/f"]);
+        }
+        Ok("Location consent set to Deny (Wi-Fi WlanSvc remains active).".into())
+    }
 }
 
 // =========================================================================
@@ -1020,6 +1553,7 @@ fn paint_window(state: &mut AppState, hdc: HDC, client: RECT) {
 
     let nav_items = [
         ("System Switches", Tab::Switches, Action::TabSwitches),
+        ("Drivers & Hardware", Tab::Drivers, Action::TabDrivers),
         ("App Launcher", Tab::Apps, Action::TabApps),
         ("Quick Install", Tab::QuickInstall, Action::TabInstall),
         ("About Toolbox", Tab::About, Action::TabAbout),
@@ -1132,6 +1666,7 @@ fn paint_window(state: &mut AppState, hdc: HDC, client: RECT) {
     let content = RECT { left: main_x, top: top_h + state.s(14), right: main_r, bottom: h - foot_h - state.s(12) };
     match state.tab {
         Tab::Switches => paint_switches_tab(state, mem_dc, content, f_head, f_bold, f_body, f_small),
+        Tab::Drivers => paint_drivers_tab(state, mem_dc, content, f_head, f_bold, f_body, f_small),
         Tab::Apps => paint_apps_tab(state, mem_dc, content, f_head, f_bold, f_small),
         Tab::QuickInstall => paint_install_tab(state, mem_dc, content, f_head, f_bold, f_small),
         Tab::About => paint_about_tab(state, mem_dc, content, f_head, f_bold, f_body),
@@ -1169,20 +1704,56 @@ fn paint_switches_tab(
         DT_LEFT | DT_SINGLELINE,
     );
 
-    let rows: [(&str, &str, &str, bool, Action); 7] = [
+    let rows: [(&str, &str, &str, bool, Action); 11] = [
         (
-            "Windows Update",
-            if state.sys.wu_disabled { "DISABLED (Services stopped & policy block active)" } else { "ENABLED (Standard Windows Update)" },
-            if state.sys.wu_disabled { "Enable Update" } else { "Disable Update" },
+            "Windows Update (Permanent Lock)",
+            if state.sys.wu_disabled { "LOCKED OFF (Services, DeliveryOpt, policies & tasks off)" } else { "ENABLED (Standard Windows Update active)" },
+            if state.sys.wu_disabled { "Enable Update" } else { "Lock Off" },
             state.sys.wu_disabled,
             Action::ToggleWindowsUpdate,
         ),
         (
-            "Desktop Shell Mode",
-            if state.sys.topbar_running { "Topbar Dock + Rust Shell active" } else { "Standard Windows 11 Taskbar + Rust Tools" },
-            if state.sys.topbar_running { "Use Win11 Taskbar" } else { "Enable Topbar Dock" },
-            state.sys.topbar_running,
+            "Wi-Fi, WLAN & Location Permission",
+            if state.sys.wifi_location_on { "ON (WlanSvc, lfsvc & Desktop Location Allow — Wi-Fi visible)" } else { "LOCATION OFF (Windows 11 24H2+ hides Wi-Fi SSIDs)" },
+            if state.sys.wifi_location_on { "Deny Location" } else { "Enable Wi-Fi+Loc" },
+            state.sys.wifi_location_on,
+            Action::ToggleWifiLocation,
+        ),
+        (
+            "Static UI Mode (Win 7/10 Drag — Zero Anim)",
+            if state.sys.static_ui_on { "STATIC ON (DragFullWindows=0, Transparansi & animasi OFF — CPU ringan)" } else { "ANIMATED (Efek transparan & animasi standar Windows 11)" },
+            if state.sys.static_ui_on { "Enable Animations" } else { "Static UI Mode" },
+            state.sys.static_ui_on,
+            Action::ToggleStaticUi,
+        ),
+        (
+            "Permanent Rust Shell & Explorer",
+            if state.sys.rust_shell_active { "Winlogon\\Shell = rs-shell + IFEO Explorer -> rust-explorer" } else { "Stock Windows 11 Explorer shell active" },
+            if state.sys.rust_shell_active { "Restore Explorer" } else { "Use Rust Shell" },
+            state.sys.rust_shell_active,
             Action::ToggleShellMode,
+        ),
+        (
+            "UWP / Store Hosts (Low-RAM Mode)",
+            if state.sys.uwp_blocked { "BLOCKED (Saves ~75+ MB idle RAM — Store paused)" } else { "ALLOWED (ShellAppRuntime / UWP hosts active)" },
+            if state.sys.uwp_blocked { "Allow Store UWP" } else { "Block for RAM" },
+            state.sys.uwp_blocked,
+            Action::ToggleUwpRuntime,
+        ),
+        (
+            "Windows Defender (Gaming / Max RAM)",
+            if state.sys.defender_active {
+                if state.sys.tamper_protection_on {
+                    "ON (Tamper Protection active — turn off in Security UI to disable)"
+                } else {
+                    "ON (Click to disable after confirmation — saves ~150-250 MB)"
+                }
+            } else {
+                "DISABLED (~150-250 MB RAM saved — use YuukaaGuard)"
+            },
+            if state.sys.defender_active { "Disable Defender" } else { "Enable Defender" },
+            !state.sys.defender_active,
+            Action::ToggleDefender,
         ),
         (
             "Task Manager (Ctrl+Shift+Esc)",
@@ -1199,6 +1770,13 @@ fn paint_switches_tab(
             Action::ToggleSearchMode,
         ),
         (
+            "Printer & Fingerprint Biometrics",
+            if state.sys.printer_bio_off { "Spooler & WbioSrvc OFF (Extra idle RAM saved)" } else { "Print Spooler & Biometric sign-in ON" },
+            if state.sys.printer_bio_off { "Enable Services" } else { "Disable Both" },
+            state.sys.printer_bio_off,
+            Action::TogglePrinterBio,
+        ),
+        (
             "Windows Power Plan",
             if state.sys.high_perf_power { "High Performance active (low CPU parking)" } else { "Balanced plan active" },
             if state.sys.high_perf_power { "Set Balanced" } else { "High Performance" },
@@ -1212,18 +1790,11 @@ fn paint_switches_tab(
             state.sys.hibernation_off,
             Action::ToggleHibernation,
         ),
-        (
-            "Windows Defender + YuukaaGuard",
-            "Defender kept intact for kernel protection alongside YuukaaGuard",
-            "Open Defender UI",
-            state.sys.defender_active,
-            Action::OpenDefenderSettings,
-        ),
     ];
 
-    let row_h = state.s(54);
-    let gap = state.s(8);
-    let y0 = area.top + state.s(34);
+    let row_h = state.s(40);
+    let gap = state.s(4);
+    let y0 = area.top + state.s(30);
     let busy = state.busy;
 
     for (i, &(title, desc, btn_lbl, ok_flag, act)) in rows.iter().enumerate() {
@@ -1241,16 +1812,16 @@ fn paint_switches_tab(
         let btn_w = state.s(154);
         let btn_rc = RECT {
             left: card.right - btn_w - state.s(12),
-            top: card.top + state.s(11),
+            top: card.top + state.s(9),
             right: card.right - state.s(12),
-            bottom: card.bottom - state.s(11),
+            bottom: card.bottom - state.s(9),
         };
 
         unsafe { SelectObject(hdc, f_bold) };
         draw_text(
             hdc,
             title,
-            RECT { left: card.left + state.s(14), top: card.top + state.s(7), right: btn_rc.left - state.s(10), bottom: card.top + state.s(26) },
+            RECT { left: card.left + state.s(14), top: card.top + state.s(5), right: btn_rc.left - state.s(10), bottom: card.top + state.s(24) },
             C_TEXT,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
@@ -1258,13 +1829,198 @@ fn paint_switches_tab(
         draw_text(
             hdc,
             desc,
-            RECT { left: card.left + state.s(14), top: card.top + state.s(28), right: btn_rc.left - state.s(10), bottom: card.bottom - state.s(6) },
+            RECT { left: card.left + state.s(14), top: card.top + state.s(25), right: btn_rc.left - state.s(10), bottom: card.bottom - state.s(5) },
             if ok_flag { C_GREEN } else { C_MUTED },
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
 
         unsafe { SelectObject(hdc, f_body) };
         draw_button(state, hdc, btn_rc, btn_lbl, act, act == Action::ToggleWindowsUpdate && !ok_flag, busy);
+    }
+}
+
+fn paint_drivers_tab(
+    state: &mut AppState,
+    hdc: HDC,
+    area: RECT,
+    f_head: HFONT,
+    f_bold: HFONT,
+    f_body: HFONT,
+    f_small: HFONT,
+) {
+    unsafe { SelectObject(hdc, f_head) };
+    draw_text(
+        hdc,
+        "Hardware & Driver Finder (GPU Auto-Detect, WHQL & Offline Backup)",
+        RECT { left: area.left, top: area.top, right: area.right, bottom: area.top + state.s(26) },
+        C_TEXT,
+        DT_LEFT | DT_SINGLELINE,
+    );
+
+    let snap = state.drivers.clone();
+    let busy = state.busy;
+
+    // System summary card
+    let sys_card = RECT { left: area.left, top: area.top + state.s(30), right: area.right, bottom: area.top + state.s(86) };
+    fill_rect(hdc, sys_card, C_CARD);
+    frame_rect(hdc, sys_card, if snap.has_basic_display_warn { C_RED } else { C_BORDER });
+    let model_lbl = if snap.system_model.is_empty() { "Scanning system model & CPU..." } else { &snap.system_model };
+    unsafe { SelectObject(hdc, f_bold) };
+    draw_text(
+        hdc,
+        &format!("Device: {model_lbl}"),
+        RECT { left: sys_card.left + state.s(12), top: sys_card.top + state.s(6), right: sys_card.right - state.s(12), bottom: sys_card.top + state.s(26) },
+        C_TEXT,
+        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    unsafe { SelectObject(hdc, f_small) };
+    let cpu_line = if snap.cpu_summary.is_empty() {
+        format!("Driver Backup: {} .inf package(s) in C:\\YuukaaDriversBackup", snap.backup_inf_count)
+    } else {
+        format!("CPU: {}  |  Offline Backup: {} .inf in C:\\YuukaaDriversBackup", snap.cpu_summary, snap.backup_inf_count)
+    };
+    draw_text(
+        hdc,
+        &cpu_line,
+        RECT { left: sys_card.left + state.s(12), top: sys_card.top + state.s(28), right: sys_card.right - state.s(12), bottom: sys_card.top + state.s(50) },
+        if snap.has_basic_display_warn { C_AMBER } else { C_MUTED },
+        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+
+    // 6-button driver action grid (2 rows x 3 cols)
+    let btn_gap = state.s(8);
+    let btn_w = ((area.right - area.left) - 2 * btn_gap) / 3;
+    let btn_h = state.s(30);
+    let row1_y = sys_card.bottom + state.s(8);
+    let row2_y = row1_y + btn_h + state.s(6);
+    let need_drv = snap.has_basic_display_warn || !snap.problems.is_empty();
+    let actions = [
+        ("Scan Hardware & GPU", Action::DrvScanHardware, false),
+        ("Check Online Catalog", Action::DrvCheckOnline, false),
+        ("Auto-Install Drivers (Temp WU)", Action::DrvTempWuInstall, need_drv),
+        ("Open Official Vendor Page", Action::DrvOpenVendorPage, false),
+        ("Backup Drivers (.INF)", Action::DrvBackupOffline, false),
+        ("Restore Offline Drivers", Action::DrvRestoreOffline, false),
+    ];
+    unsafe { SelectObject(hdc, f_body) };
+    for (i, &(lbl, act, prim)) in actions.iter().enumerate() {
+        let r = (i as i32) / 3;
+        let c = (i as i32) % 3;
+        let left = area.left + c * (btn_w + btn_gap);
+        let top = if r == 0 { row1_y } else { row2_y };
+        let rc = RECT { left, top, right: left + btn_w, bottom: top + btn_h };
+        draw_button(state, hdc, rc, lbl, act, prim, busy && act != Action::DrvOpenVendorPage);
+    }
+
+    // Detected GPUs section
+    let mut y = row2_y + btn_h + state.s(12);
+    unsafe { SelectObject(hdc, f_bold) };
+    draw_text(
+        hdc,
+        "Detected Display / GPU Adapters",
+        RECT { left: area.left, top: y, right: area.right, bottom: y + state.s(20) },
+        C_TEXT,
+        DT_LEFT | DT_SINGLELINE,
+    );
+    y += state.s(22);
+
+    if snap.gpus.is_empty() {
+        let empty_rc = RECT { left: area.left, top: y, right: area.right, bottom: y + state.s(36) };
+        fill_rect(hdc, empty_rc, C_CARD);
+        frame_rect(hdc, empty_rc, C_BORDER);
+        unsafe { SelectObject(hdc, f_small) };
+        draw_text(hdc, "Click 'Scan Hardware & GPU' to detect NVIDIA / AMD / Intel adapters.", empty_rc, C_MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        y += state.s(42);
+    } else {
+        for gpu in snap.gpus.iter().take(2) {
+            let card_h = state.s(54);
+            let card = RECT { left: area.left, top: y, right: area.right, bottom: y + card_h };
+            fill_rect(hdc, card, C_CARD);
+            frame_rect(hdc, card, if gpu.is_basic_display { C_RED } else { C_BORDER });
+            let bar_col = if gpu.is_basic_display { C_RED } else { C_GREEN };
+            fill_rect(hdc, RECT { left: card.left, top: card.top, right: card.left + 4, bottom: card.bottom }, bar_col);
+            unsafe { SelectObject(hdc, f_bold) };
+            let head_txt = if gpu.is_basic_display {
+                format!("[WARNING: NO GPU DRIVER] {}", gpu.name)
+            } else {
+                format!("[{}] {}  |  v{} ({})", gpu.vendor, gpu.name, gpu.driver_ver, gpu.driver_date)
+            };
+            draw_text(
+                hdc,
+                &head_txt,
+                RECT { left: card.left + state.s(12), top: card.top + state.s(5), right: card.right - state.s(10), bottom: card.top + state.s(25) },
+                if gpu.is_basic_display { C_RED } else { C_TEXT },
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            unsafe { SelectObject(hdc, f_small) };
+            let sub_txt = if gpu.online_hint.is_empty() {
+                format!("Hardware ID: {}", gpu.hw_key)
+            } else {
+                format!("{}  |  Online: {}", gpu.hw_key, gpu.online_hint)
+            };
+            draw_text(
+                hdc,
+                &sub_txt,
+                RECT { left: card.left + state.s(12), top: card.top + state.s(28), right: card.right - state.s(10), bottom: card.bottom - state.s(5) },
+                if gpu.online_hint.is_empty() { C_MUTED } else { C_GREEN },
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            y += card_h + state.s(6);
+        }
+    }
+
+    // Missing / error PnP devices section
+    y += state.s(4);
+    unsafe { SelectObject(hdc, f_bold) };
+    draw_text(
+        hdc,
+        &format!("Missing / Problem PnP Devices ({})", snap.problems.len()),
+        RECT { left: area.left, top: y, right: area.right, bottom: y + state.s(20) },
+        C_TEXT,
+        DT_LEFT | DT_SINGLELINE,
+    );
+    y += state.s(22);
+
+    if snap.problems.is_empty() {
+        let ok_rc = RECT { left: area.left, top: y, right: area.right, bottom: (y + state.s(38)).min(area.bottom) };
+        fill_rect(hdc, ok_rc, C_CARD);
+        frame_rect(hdc, ok_rc, C_BORDER);
+        unsafe { SelectObject(hdc, f_small) };
+        draw_text(
+            hdc,
+            "All PnP hardware devices have working drivers installed (0 ConfigManager error codes).",
+            RECT { left: ok_rc.left + state.s(12), top: ok_rc.top, right: ok_rc.right - state.s(12), bottom: ok_rc.bottom },
+            C_GREEN,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    } else {
+        let row_h = state.s(38);
+        for p in snap.problems.iter() {
+            if y + row_h > area.bottom {
+                break;
+            }
+            let rc = RECT { left: area.left, top: y, right: area.right, bottom: y + row_h };
+            fill_rect(hdc, rc, C_CARD);
+            frame_rect(hdc, rc, C_AMBER);
+            unsafe { SelectObject(hdc, f_bold) };
+            draw_text(
+                hdc,
+                &format!("{} ({}) — Err {}", p.name, p.class_name, p.err_code),
+                RECT { left: rc.left + state.s(10), top: rc.top + state.s(3), right: rc.right - state.s(10), bottom: rc.top + state.s(19) },
+                C_AMBER,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            unsafe { SelectObject(hdc, f_small) };
+            let sub = if p.online_hint.is_empty() { p.hw_key.clone() } else { format!("{} -> {}", p.hw_key, p.online_hint) };
+            draw_text(
+                hdc,
+                &sub,
+                RECT { left: rc.left + state.s(10), top: rc.top + state.s(20), right: rc.right - state.s(10), bottom: rc.bottom - state.s(2) },
+                C_MUTED,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            y += row_h + state.s(4);
+        }
     }
 }
 
@@ -1279,10 +2035,10 @@ fn paint_apps_tab(state: &mut AppState, hdc: HDC, area: RECT, f_head: HFONT, f_b
     );
 
     let cols = 2;
-    let gap = state.s(10);
+    let gap = state.s(8);
     let col_w = ((area.right - area.left) - gap) / cols;
-    let card_h = state.s(74);
-    let y0 = area.top + state.s(34);
+    let card_h = state.s(64);
+    let y0 = area.top + state.s(32);
 
     for (idx, app) in APPS.iter().enumerate() {
         let r = (idx as i32) / cols;
@@ -1385,7 +2141,7 @@ fn paint_about_tab(state: &mut AppState, hdc: HDC, area: RECT, f_head: HFONT, f_
     unsafe { SelectObject(hdc, f_head) };
     draw_text(
         hdc,
-        "Yuukaa Toolbox v0.1.1 — Standalone Windows Control Center",
+        "Yuukaa Toolbox v0.1.2 — Standalone Windows Control Center",
         RECT { left: card.left + state.s(18), top: card.top + state.s(18), right: card.right - state.s(18), bottom: card.top + state.s(46) },
         C_TEXT,
         DT_LEFT | DT_SINGLELINE,
@@ -1538,8 +2294,8 @@ fn main() {
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            960,
-            620,
+            980,
+            695,
             null_mut(),
             null_mut(),
             hinst,
@@ -1608,5 +2364,13 @@ mod tests {
         if cfg!(target_pointer_width = "64") {
             assert!(is_64bit_os_with_env(false));
         }
+    }
+
+    #[test]
+    fn detects_static_ui_state_from_override_and_registry() {
+        assert!(static_ui_from_state(Some("1"), Some("1"), Some(1), Some("1")));
+        assert!(!static_ui_from_state(Some("0"), Some("0"), Some(0), Some("0")));
+        assert!(static_ui_from_state(Some("0"), Some("0"), Some(0), None));
+        assert!(!static_ui_from_state(Some("1"), Some("0"), Some(0), None));
     }
 }
